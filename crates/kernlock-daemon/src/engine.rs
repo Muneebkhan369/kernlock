@@ -515,8 +515,7 @@ impl KernLockEngine {
                 let vault_dir = engine.quarantine.vault_dir().to_path_buf();
                 let rules = engine.rules.clone();
                 let engine_for_policy = engine.clone();
-                let policy_provider =
-                    Arc::new(move || engine_for_policy.get_policy().unwrap_or_default());
+                let policy_provider = Arc::new(move || engine_for_policy.enforcement_policy());
 
                 monitor.start(vault_dir, policy_provider, rules, move |event, alert| {
                     let _ = engine.storage.insert_event(&event);
@@ -536,12 +535,8 @@ impl KernLockEngine {
 
     pub fn evaluate_authorization_request(&self, path_str: &str, pid: i32, is_exec: bool) -> bool {
         let path = Path::new(path_str);
-        let policy = self.storage.get_policy().unwrap_or_default();
-
-        // 1. Audit mode observes and allows
-        if policy.mode == SecurityMode::Audit {
-            return false;
-        }
+        let policy = self.enforcement_policy();
+        // Audit scans and records below, but never blocks.
 
         // 2. Policy path exclusions
         if policy.is_path_excluded(path) {
@@ -618,7 +613,8 @@ impl KernLockEngine {
                         let _ = self.storage.insert_event(&event);
                         let _ = self.storage.insert_alert(&alert);
 
-                        return true; // BLOCKED
+                        // Audit observed and recorded; it never blocks.
+                        return policy.mode != SecurityMode::Audit;
                     }
                 } else if policy.mode == SecurityMode::Strict {
                     return true;
@@ -916,8 +912,7 @@ impl KernLockEngine {
             let engine = self.clone();
             let rules = self.rules.clone();
             let engine_for_policy = self.clone();
-            let policy_provider =
-                Arc::new(move || engine_for_policy.get_policy().unwrap_or_default());
+            let policy_provider = Arc::new(move || engine_for_policy.enforcement_policy());
             let client = kernlock_platform::windows::MinifilterClient::new();
             client.start(rules, policy_provider, move |event, alert| {
                 let _ = engine.storage.insert_event(&event);
@@ -929,6 +924,23 @@ impl KernLockEngine {
 
     pub fn get_policy(&self) -> Result<PolicyConfig> {
         Ok(self.storage.get_policy()?)
+    }
+
+    /// Enforcement policy: a storage/policy read error must NEVER
+    /// silently downgrade to the Audit default (fail-open). Fall back
+    /// to Strict with default thresholds and log loudly; status paths
+    /// may still surface the error separately.
+    pub fn enforcement_policy(&self) -> PolicyConfig {
+        match self.storage.get_policy() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("policy read failed ({e}); failing closed to Strict");
+                PolicyConfig {
+                    mode: SecurityMode::Strict,
+                    ..PolicyConfig::default()
+                }
+            }
+        }
     }
 
     pub fn update_policy(&self, mut policy: PolicyConfig) -> Result<PolicyConfig> {

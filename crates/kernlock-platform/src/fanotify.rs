@@ -59,8 +59,7 @@ pub enum FanotifyMonitorHealth {
 use {
     chrono::Utc,
     kernlock_core::{
-        scan_file_from_fd, AlertStatus, EventCategory, PolicyConfig, RuleEngine, SecurityEvent,
-        ThreatAlert,
+        AlertStatus, EventCategory, PolicyConfig, RuleEngine, SecurityEvent, ThreatAlert,
     },
     std::fs,
     std::path::PathBuf,
@@ -1121,6 +1120,36 @@ impl FanotifyPermissionMonitor {
     }
 
     pub fn probe_support() -> FanotifyProbeDetails {
+        // Cached: probing marks every mount on a throwaway group, so
+        // permission events queue unread during the probe. Status polls
+        // must not repeatedly stall host exec/open. 30s TTL; live monitor
+        // coverage (not this probe) is authoritative while running.
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::OnceLock;
+            static CACHE: OnceLock<Mutex<Option<(Instant, FanotifyProbeDetails)>>> =
+                OnceLock::new();
+            let cache = CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = cache.lock() {
+                if let Some((at, details)) = guard.as_ref() {
+                    if at.elapsed() < Duration::from_secs(30) {
+                        return details.clone();
+                    }
+                }
+            }
+            let fresh = Self::probe_support_uncached();
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((Instant::now(), fresh.clone()));
+            }
+            return fresh;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::probe_support_uncached()
+        }
+    }
+
+    fn probe_support_uncached() -> FanotifyProbeDetails {
         #[cfg(target_os = "linux")]
         {
             let selection = Self::discover_mount_selection();
@@ -2589,10 +2618,10 @@ impl FanotifyPermissionMonitor {
         if policy.is_path_excluded(&real_path) {
             return allow;
         }
-        // 4. Audit mode observes without blocking.
-        if policy.mode == SecurityMode::Audit {
-            return allow;
-        }
+        // 4. Audit mode observes: it still scans and records threats
+        // below, but the final decision is always allow. (Previously it
+        // returned before scanning, so kernel events were neither
+        // observed nor logged despite the UI claiming otherwise.)
 
         // 4b. File type: directories, FIFOs, sockets and devices
         // cannot be executed and scanning them errors (EISDIR/ESPIPE),
@@ -2630,23 +2659,25 @@ impl FanotifyPermissionMonitor {
         // TOCTOU path race), through the verdict cache when the file
         // identity is known.
         let scan = |fd: i32| -> Result<(ScanVerdict, bool), String> {
-            scan_file_from_fd(fd, &path_str, rules, policy)
-                .map(|res| {
-                    let cacheable = !res.excluded;
-                    (
-                        ScanVerdict {
-                            risk_score: res.risk_score,
-                            is_suspicious: res.is_suspicious,
-                            sha256: res.sha256,
-                            threat_name: res.threat_name,
-                            severity: res.severity,
-                            summary: res.summary,
-                            rule_ids: res.matches.iter().map(|m| m.rule_id.clone()).collect(),
-                        },
-                        cacheable,
-                    )
-                })
-                .map_err(|e| e.to_string())
+            kernlock_core::analyzer::scan_file_from_fd_deadline(
+                fd, &path_str, rules, policy, deadline,
+            )
+            .map(|res| {
+                let cacheable = !res.excluded;
+                (
+                    ScanVerdict {
+                        risk_score: res.risk_score,
+                        is_suspicious: res.is_suspicious,
+                        sha256: res.sha256,
+                        threat_name: res.threat_name,
+                        severity: res.severity,
+                        summary: res.summary,
+                        rule_ids: res.matches.iter().map(|m| m.rule_id.clone()).collect(),
+                    },
+                    cacheable,
+                )
+            })
+            .map_err(|e| e.to_string())
         };
         let verdict_result: Result<ScanVerdict, EventFailure> =
             match (cache, Self::file_identity_key(event_fd, &path_str)) {
@@ -2696,7 +2727,9 @@ impl FanotifyPermissionMonitor {
             &verdict.rule_ids,
             policy.auto_quarantine_threshold,
         ) {
-            let action = if is_exec {
+            let action = if policy.mode == SecurityMode::Audit {
+                "AuditObservedWouldBlock"
+            } else if is_exec {
                 "KernelExecutionBlocked"
             } else {
                 "KernelFileAccessBlocked"
@@ -2764,7 +2797,12 @@ impl FanotifyPermissionMonitor {
                 },
             };
             EvalOutcome {
-                decision: libc::FAN_DENY,
+                // Audit records the would-block verdict but allows.
+                decision: if policy.mode == SecurityMode::Audit {
+                    libc::FAN_ALLOW
+                } else {
+                    libc::FAN_DENY
+                },
                 threat: Some((event, alert)),
                 failure: None,
             }

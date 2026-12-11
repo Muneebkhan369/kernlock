@@ -710,3 +710,55 @@ fn test_privileged_linux_fanotify_multi_mount_hotplug() {
         );
     }
 }
+
+#[test]
+fn test_audit_mode_scans_records_and_allows() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let rules = RuleEngine::builtin();
+        let policy = PolicyConfig {
+            mode: SecurityMode::Audit,
+            ..Default::default()
+        };
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+        let on_threat = move |_e: kernlock_core::SecurityEvent, _a: kernlock_core::ThreatAlert| {
+            c.fetch_add(1, Ordering::SeqCst);
+        };
+        let path = tmp.path().join("evil.sh");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(
+            b"#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\n",
+        )
+        .unwrap();
+        f.sync_all().unwrap();
+        let res = FanotifyPermissionMonitor::evaluate_event(
+            f.as_raw_fd(),
+            99999,
+            1234,
+            FAN_OPEN_EXEC_PERM,
+            &vault_dir,
+            &policy,
+            &rules,
+            &on_threat,
+        );
+        assert_eq!(res, libc::FAN_ALLOW, "Audit must allow");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "Audit must scan and record"
+        );
+    }
+}
