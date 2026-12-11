@@ -141,7 +141,7 @@ fn test_fanotify_event_evaluation_via_fd_direct_scanning_and_race_safety() {
 }
 
 #[test]
-fn test_fanotify_evaluate_error_fail_closed_in_strict_fail_open_in_protection() {
+fn test_fanotify_evaluate_error_fail_closed_in_strict_and_protection() {
     #[cfg(target_os = "linux")]
     {
         let tmp = TempDir::new().unwrap();
@@ -174,7 +174,9 @@ fn test_fanotify_evaluate_error_fail_closed_in_strict_fail_open_in_protection() 
             "Strict mode must fail-closed (FAN_DENY) on scan failure"
         );
 
-        // In Protection mode: fail-open (libc::FAN_ALLOW)
+        // In Protection mode: also fail-closed (libc::FAN_DENY). A scan
+        // error must not become an execution bypass; previously this
+        // failed open.
         let protection_policy = PolicyConfig {
             mode: SecurityMode::Protection,
             ..Default::default()
@@ -191,8 +193,8 @@ fn test_fanotify_evaluate_error_fail_closed_in_strict_fail_open_in_protection() 
         );
         assert_eq!(
             res_protection,
-            libc::FAN_ALLOW,
-            "Protection mode must fail-open (FAN_ALLOW) on scan failure"
+            libc::FAN_DENY,
+            "Protection mode must fail-closed (FAN_DENY) on scan failure"
         );
     }
 }

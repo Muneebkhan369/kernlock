@@ -1,7 +1,49 @@
+//! Linux fanotify permission-event monitoring (pre-execution blocking).
+//!
+//! # Failure policy (fail-closed where enforcement is promised)
+//!
+//! A permission event that cannot be evaluated must never silently allow
+//! execution in an enforcing mode:
+//!
+//! | Situation | Audit | Protection | Strict |
+//! |---|---|---|---|
+//! | Scan error / unreadable file | allow, record degradation | **deny** | **deny** |
+//! | Scan timeout | allow, record degradation | **deny** | **deny** |
+//! | Worker queue full (overflow) | allow, record degradation | **deny** | **deny** |
+//! | Worker panic | allow, record degradation | **deny** | **deny** |
+//! | Malformed event with a pending fd | allow, record degradation | **deny** | **deny** |
+//! | Shutdown with events pending | allow | **deny** | **deny** |
+//! | Kernel queue overflow (`FAN_Q_OVERFLOW`) | Degraded until resync | Degraded until resync | Degraded until resync |
+//! | Selected mount unmarked | Degraded, never Active | Degraded, never Active | Degraded, never Active |
+//!
+//! Audit mode is observe-only by definition, so it allows — but every
+//! failure above is recorded as a visible degradation reason instead of
+//! passing silently. Protection and Strict deny: an attacker who can
+//! crash, stall, or flood the scanner must not thereby gain execution.
+//! (Previously Protection failed open on scan errors; that was a bypass.)
+//!
+//! Every permission event read from the kernel receives exactly one
+//! response (allow or deny per the table) and its event fd is closed
+//! exactly once, including on malformed neighbouring events, response
+//! write failures, worker panics/timeouts, queue overflow, and shutdown.
+//!
+//! Mount coverage is dynamic: `/proc/self/mountinfo` is watched while the
+//! monitor runs, mounts added after startup (hot-plugged USB, new tmpfs)
+//! are marked, removed mounts are untracked, and health is `Degraded`
+//! (never `Running`/`Active`) while any selected mount is unmarked.
+//! Health recovers to `Running` when coverage is restored and after a
+//! kernel-queue-overflow resync re-verifies every mark; dropped events
+//! from an overflow cannot be retroactively blocked, so the overflow is
+//! counted and logged even after recovery.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tracing::info;
+
+use kernlock_core::{SecurityMode, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FanotifyMonitorHealth {
@@ -18,7 +60,7 @@ use {
     chrono::Utc,
     kernlock_core::{
         scan_file_from_fd, AlertStatus, EventCategory, PolicyConfig, RuleEngine, SecurityEvent,
-        SecurityMode, ThreatAlert,
+        ThreatAlert,
     },
     std::fs,
     std::path::PathBuf,
@@ -48,18 +90,58 @@ pub struct FanotifyProbeDetails {
     pub excluded_mounts: Vec<String>,
 }
 
-/// One entry from `/proc/mounts`.
+/// One mount from `/proc/mounts` or `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub source: String,
     pub mountpoint: String,
     pub fstype: String,
     pub options: String,
+    /// Kernel mount ID (mountinfo only; `None` from `/proc/mounts`).
+    pub mount_id: Option<u64>,
+    /// `major:minor` device of the mounted filesystem (mountinfo only).
+    pub dev: Option<String>,
+    /// Root of the mount within its filesystem (mountinfo only); this is
+    /// what distinguishes bind mounts of different subtrees.
+    pub root: Option<String>,
+}
+
+/// Stable identity of one mount instance for mark tracking / diffing.
+///
+/// Keyed by mountpoint + device + fstype + bind root: a remount or a
+/// different filesystem stacked on the same mountpoint is a *different*
+/// identity (the old mark does not cover it), while the same mount seen
+/// again on the next mountinfo poll is the *same* identity (no duplicate
+/// mark). The kernel mount ID is deliberately not part of the identity:
+/// it changes across mount-namespace propagation for the same mount.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MountIdentity {
+    pub mountpoint: String,
+    pub dev: Option<String>,
+    pub fstype: String,
+    pub root: Option<String>,
+    pub source: String,
 }
 
 impl MountEntry {
     pub fn describe(&self) -> String {
         format!("{} ({})", self.mountpoint, self.fstype)
+    }
+
+    pub fn identity(&self) -> MountIdentity {
+        MountIdentity {
+            mountpoint: self.mountpoint.clone(),
+            dev: self.dev.clone(),
+            fstype: self.fstype.clone(),
+            root: self.root.clone(),
+            // Source only disambiguates when mountinfo device/root are
+            // unavailable (parsed from /proc/mounts).
+            source: if self.dev.is_some() {
+                String::new()
+            } else {
+                self.source.clone()
+            },
+        }
     }
 }
 
@@ -199,32 +281,19 @@ fn unescape_mount_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Pure `/proc/mounts` parser + mount selection, split out for unit tests.
-///
-/// - Stacked mounts on one mountpoint: only the topmost (last) entry is
-///   kept, because marking the path marks the topmost mount.
-/// - Bind mounts (same source, several mountpoints) are all kept:
-///   `FAN_MARK_MOUNT` marks are per-mount, so each mountpoint needs its
-///   own mark or binaries reached through the other path bypass checks.
-pub fn parse_mount_selection(content: &str) -> MountSelection {
-    let mut entries: Vec<MountEntry> = Vec::new();
-    for line in content.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let entry = MountEntry {
-            source: unescape_mount_field(parts[0]),
-            mountpoint: unescape_mount_field(parts[1]),
-            fstype: parts[2].to_string(),
-            options: parts.get(3).copied().unwrap_or_default().to_string(),
-        };
-        entries.retain(|e| e.mountpoint != entry.mountpoint);
-        entries.push(entry);
-    }
-
-    let mut selection = MountSelection::default();
+/// Split parsed entries into selected/excluded. Stacked mounts on one
+/// mountpoint keep only the topmost (last) entry, because marking the
+/// path marks the topmost mount; bind mounts (same filesystem, several
+/// mountpoints) are all kept because `FAN_MARK_MOUNT` marks are
+/// per-mount.
+fn select_mount_entries(entries: Vec<MountEntry>) -> MountSelection {
+    let mut deduped: Vec<MountEntry> = Vec::new();
     for entry in entries {
+        deduped.retain(|e| e.mountpoint != entry.mountpoint);
+        deduped.push(entry);
+    }
+    let mut selection = MountSelection::default();
+    for entry in deduped {
         if mount_is_selected(&entry) {
             selection.selected.push(entry);
         } else {
@@ -244,6 +313,232 @@ pub fn parse_mount_selection(content: &str) -> MountSelection {
     selection
 }
 
+/// Pure `/proc/mounts` parser + mount selection, split out for unit tests.
+pub fn parse_mount_selection(content: &str) -> MountSelection {
+    let mut entries: Vec<MountEntry> = Vec::new();
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        entries.push(MountEntry {
+            source: unescape_mount_field(parts[0]),
+            mountpoint: unescape_mount_field(parts[1]),
+            fstype: parts[2].to_string(),
+            options: parts.get(3).copied().unwrap_or_default().to_string(),
+            mount_id: None,
+            dev: None,
+            root: None,
+        });
+    }
+    select_mount_entries(entries)
+}
+
+/// Pure `/proc/self/mountinfo` parser.
+///
+/// Format per line (proc(5)):
+/// `mountID parentID major:minor root mountpoint options [optional...] - fstype source superoptions`
+/// The optional fields are variable-length and terminated by a literal
+/// `-` field; root/mountpoint/source carry octal escapes. Malformed
+/// lines are skipped, never fatal: one odd line must not lose coverage
+/// tracking for every other mount.
+pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Minimum: 6 fixed + "-" + fstype + source = 9 fields.
+        if parts.len() < 9 {
+            continue;
+        }
+        let Some(sep) = parts.iter().position(|f| *f == "-") else {
+            continue;
+        };
+        if sep < 6 || parts.len() < sep + 3 {
+            continue;
+        }
+        entries.push(MountEntry {
+            mount_id: parts[0].parse::<u64>().ok(),
+            dev: Some(parts[2].to_string()),
+            root: Some(unescape_mount_field(parts[3])),
+            mountpoint: unescape_mount_field(parts[4]),
+            options: parts[5].to_string(),
+            fstype: parts[sep + 1].to_string(),
+            source: unescape_mount_field(parts[sep + 2]),
+        });
+    }
+    entries
+}
+
+/// Mount selection from `/proc/self/mountinfo` content; same selection
+/// rules as [`parse_mount_selection`], with mount identity fields filled.
+pub fn parse_mountinfo_selection(content: &str) -> MountSelection {
+    select_mount_entries(parse_mountinfo(content))
+}
+
+/// Difference between two selected-mount sets, by [`MountIdentity`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MountDiff {
+    /// Selected now, not selected before: must be marked.
+    pub added: Vec<MountEntry>,
+    /// Selected before, not selected now: unmark/untrack. Includes the
+    /// old identity when a different filesystem is remounted/stacked on
+    /// the same mountpoint (which also appears in `added`).
+    pub removed: Vec<MountEntry>,
+    /// Selected in both with the same identity: mark already in place,
+    /// do not mark again.
+    pub unchanged: Vec<MountEntry>,
+}
+
+pub fn diff_selected_mounts(old: &[MountEntry], new: &[MountEntry]) -> MountDiff {
+    let old_ids: HashMap<MountIdentity, &MountEntry> =
+        old.iter().map(|e| (e.identity(), e)).collect();
+    let new_ids: HashSet<MountIdentity> = new.iter().map(|e| e.identity()).collect();
+    let mut diff = MountDiff::default();
+    for entry in new {
+        if old_ids.contains_key(&entry.identity()) {
+            diff.unchanged.push(entry.clone());
+        } else {
+            diff.added.push(entry.clone());
+        }
+    }
+    for entry in old {
+        if !new_ids.contains(&entry.identity()) {
+            diff.removed.push(entry.clone());
+        }
+    }
+    diff
+}
+
+/// What to answer a permission event that could not be evaluated, and
+/// whether the failure must be recorded as a visible degradation.
+/// See the module-level failure-policy table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureDecision {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventFailure {
+    ScanError,
+    ScanTimeout,
+    QueueOverflow,
+    WorkerPanic,
+    MalformedEvent,
+    Shutdown,
+}
+
+pub fn failure_decision(mode: SecurityMode, _failure: EventFailure) -> FailureDecision {
+    match mode {
+        // Observe-only: allow, but callers must record the degradation.
+        SecurityMode::Audit => FailureDecision::Allow,
+        // Enforcing modes fail closed: crashing/stalling/flooding the
+        // scanner must not become an execution bypass.
+        SecurityMode::Protection | SecurityMode::Strict => FailureDecision::Deny,
+    }
+}
+
+/// One parsed item from a fanotify event buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedEvent {
+    Permission {
+        fd: i32,
+        pid: i32,
+        mask: u64,
+    },
+    /// `FAN_Q_OVERFLOW`: the kernel dropped events.
+    QueueOverflow,
+    /// Notification event without a pending fd (fd < 0, not overflow).
+    Notification {
+        mask: u64,
+    },
+    /// Malformed/truncated metadata. `pending_fd` is set only when the
+    /// header itself is complete and trustworthy (valid version, event
+    /// claims to extend past the buffer): that fd may be a real pending
+    /// permission event and must still be answered per failure policy.
+    /// For garbage headers the fd field is untrusted and must not be
+    /// answered or closed (it could name an unrelated descriptor).
+    Malformed {
+        reason: String,
+        pending_fd: Option<i32>,
+    },
+}
+
+/// `sizeof(struct fanotify_event_metadata)`.
+pub const FANOTIFY_METADATA_LEN: usize = 24;
+/// `FANOTIFY_METADATA_VERSION`.
+pub const FANOTIFY_METADATA_VERSION: u8 = 3;
+/// `FAN_Q_OVERFLOW`.
+pub const FAN_Q_OVERFLOW_MASK: u64 = 0x0000_4000;
+
+/// Parse a raw fanotify read buffer. Pure and platform-independent so
+/// malformed-buffer handling is unit-testable without the kernel.
+///
+/// A malformed event never abandons the rest of the buffer: parsing
+/// resynchronises at the next metadata-sized boundary and subsequent
+/// well-formed events are still returned (and must be answered).
+pub fn parse_event_buffer(buf: &[u8]) -> Vec<ParsedEvent> {
+    let mut events = Vec::new();
+    let mut offset = 0usize;
+    while offset + FANOTIFY_METADATA_LEN <= buf.len() {
+        let h = &buf[offset..offset + FANOTIFY_METADATA_LEN];
+        let event_len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        let vers = h[4];
+        let metadata_len = u16::from_le_bytes([h[6], h[7]]) as usize;
+        let mask = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+        let fd = i32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+        let pid = i32::from_le_bytes([h[20], h[21], h[22], h[23]]);
+        let remaining = buf.len() - offset;
+
+        if vers != FANOTIFY_METADATA_VERSION || metadata_len < FANOTIFY_METADATA_LEN {
+            events.push(ParsedEvent::Malformed {
+                reason: format!(
+                    "bad fanotify metadata version {vers} / metadata_len {metadata_len}"
+                ),
+                pending_fd: None,
+            });
+            offset += FANOTIFY_METADATA_LEN;
+            continue;
+        }
+        if event_len < FANOTIFY_METADATA_LEN {
+            events.push(ParsedEvent::Malformed {
+                reason: format!("fanotify event_len {event_len} smaller than metadata header"),
+                pending_fd: None,
+            });
+            offset += FANOTIFY_METADATA_LEN;
+            continue;
+        }
+        if event_len > remaining {
+            events.push(ParsedEvent::Malformed {
+                reason: format!(
+                    "fanotify event_len {event_len} exceeds remaining buffer {remaining} (truncated event)"
+                ),
+                pending_fd: if fd >= 0 { Some(fd) } else { None },
+            });
+            offset = buf.len();
+            break;
+        }
+        if mask & FAN_Q_OVERFLOW_MASK != 0 {
+            events.push(ParsedEvent::QueueOverflow);
+        } else if fd >= 0 {
+            events.push(ParsedEvent::Permission { fd, pid, mask });
+        } else {
+            events.push(ParsedEvent::Notification { mask });
+        }
+        offset += event_len;
+    }
+    if offset < buf.len() && !buf[offset..].iter().all(|b| *b == 0) {
+        events.push(ParsedEvent::Malformed {
+            reason: format!(
+                "{} trailing byte(s) too short for fanotify metadata",
+                buf.len() - offset
+            ),
+            pending_fd: None,
+        });
+    }
+    events
+}
+
 /// Human-readable degraded reason for selected-but-unmarked mounts.
 pub fn unmonitored_mounts_reason(unmonitored: &[String]) -> Option<String> {
     if unmonitored.is_empty() {
@@ -254,6 +549,233 @@ pub fn unmonitored_mounts_reason(unmonitored: &[String]) -> Option<String> {
             unmonitored.len(),
             unmonitored.join(", ")
         ))
+    }
+}
+
+/// Identity of the exact file object a verdict was computed for.
+///
+/// Keyed by device + inode + size + mtime + **ctime** + path. Same-path
+/// replacement is a different inode (cache miss, rescan); in-place
+/// modification updates ctime even if an attacker resets mtime/size
+/// with `utimens`, because ctime cannot be set from userspace. The path
+/// is included because scan rules evaluate the path (path rules, format
+/// by extension), so the same inode reached via a different path is
+/// rescanned. The SHA-256 from the scan is stored in the verdict and
+/// re-checked against current policy exclusions on every hit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileIdentityKey {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub path: String,
+}
+
+/// Policy-independent scan outcome safe to cache. The block/allow
+/// decision is re-derived from the *current* policy on every use
+/// (threshold, excluded hashes), so a policy change takes effect
+/// immediately even for cached files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanVerdict {
+    pub risk_score: u32,
+    pub is_suspicious: bool,
+    pub sha256: String,
+    pub threat_name: Option<String>,
+    pub severity: Severity,
+    pub summary: String,
+    pub rule_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheOutcome {
+    /// Verdict from cache or from a coalesced in-flight scan.
+    Verdict(ScanVerdict),
+    /// This caller scanned (or tried to) itself.
+    Scanned(ScanVerdict),
+    /// Waited past the deadline for an in-flight scan of the same file.
+    Timeout,
+    /// Scan failed/panicked; nothing was cached.
+    ScanFailed(String),
+}
+
+struct VerdictCacheInner {
+    entries: HashMap<FileIdentityKey, (ScanVerdict, Instant)>,
+    order: VecDeque<FileIdentityKey>,
+    inflight: HashSet<FileIdentityKey>,
+}
+
+/// Bounded verdict cache with in-flight dedup: concurrent opens of the
+/// same file object coalesce onto one scan; every waiter still gets its
+/// own outcome (and answers its own permission event). Bounded by
+/// capacity (oldest-first eviction) and TTL.
+pub struct VerdictCache {
+    inner: Mutex<VerdictCacheInner>,
+    ready: Condvar,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl VerdictCache {
+    pub fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(VerdictCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                inflight: HashSet::new(),
+            }),
+            ready: Condvar::new(),
+            capacity: capacity.max(1),
+            ttl,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn fresh_locked(
+        &self,
+        inner: &mut VerdictCacheInner,
+        key: &FileIdentityKey,
+    ) -> Option<ScanVerdict> {
+        match inner.entries.get(key) {
+            Some((verdict, at)) if at.elapsed() < self.ttl => Some(verdict.clone()),
+            Some(_) => {
+                inner.entries.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Return a verdict for `key`, scanning via `scan` on a miss.
+    /// `scan` returns `(verdict, cacheable)`; non-cacheable verdicts
+    /// (e.g. policy-excluded results, whose cleanliness depends on the
+    /// policy at scan time) are returned but never stored. Scan errors
+    /// and panics are never cached and never leave the key stuck
+    /// in-flight. Waiting for a coalesced scan is bounded by `deadline`.
+    pub fn get_or_scan<F>(&self, key: &FileIdentityKey, deadline: Instant, scan: F) -> CacheOutcome
+    where
+        F: FnOnce() -> Result<(ScanVerdict, bool), String>,
+    {
+        let mut scan = Some(scan);
+        loop {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(verdict) = self.fresh_locked(&mut inner, key) {
+                return CacheOutcome::Verdict(verdict);
+            }
+            if inner.inflight.contains(key) {
+                let now = Instant::now();
+                if now >= deadline {
+                    return CacheOutcome::Timeout;
+                }
+                let wait = (deadline - now).min(Duration::from_millis(50));
+                let (guard, _) = match self.ready.wait_timeout(inner, wait) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                drop(guard);
+                continue;
+            }
+            // Become the scanning owner for this key.
+            inner.inflight.insert(key.clone());
+            drop(inner);
+
+            let Some(scan_fn) = scan.take() else {
+                self.finish_inflight(key, None);
+                return CacheOutcome::ScanFailed("scan closure already consumed".to_string());
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(scan_fn));
+            return match result {
+                Ok(Ok((verdict, cacheable))) => {
+                    self.finish_inflight(
+                        key,
+                        if cacheable {
+                            Some(verdict.clone())
+                        } else {
+                            None
+                        },
+                    );
+                    CacheOutcome::Scanned(verdict)
+                }
+                Ok(Err(e)) => {
+                    self.finish_inflight(key, None);
+                    CacheOutcome::ScanFailed(e)
+                }
+                Err(_) => {
+                    self.finish_inflight(key, None);
+                    CacheOutcome::ScanFailed("scan panicked".to_string())
+                }
+            };
+        }
+    }
+
+    fn finish_inflight(&self, key: &FileIdentityKey, verdict: Option<ScanVerdict>) {
+        {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.inflight.remove(key);
+            if let Some(verdict) = verdict {
+                if !inner.entries.contains_key(key) {
+                    inner.order.push_back(key.clone());
+                }
+                inner.entries.insert(key.clone(), (verdict, Instant::now()));
+                while inner.entries.len() > self.capacity {
+                    match inner.order.pop_front() {
+                        Some(oldest) => {
+                            inner.entries.remove(&oldest);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.ready.notify_all();
+    }
+}
+
+/// Tunables for the permission-event monitor. Defaults bound every
+/// resource the event path can consume: worker threads, queued events,
+/// per-scan time, and cached verdicts.
+#[derive(Debug, Clone)]
+pub struct FanotifyMonitorConfig {
+    pub worker_threads: usize,
+    pub queue_capacity: usize,
+    pub scan_timeout: Duration,
+    pub cache_capacity: usize,
+    pub cache_ttl: Duration,
+    /// Fallback mountinfo reconcile interval (mountinfo `POLLPRI`
+    /// wakeups are handled immediately; this bounds staleness if a
+    /// wakeup is ever missed).
+    pub mount_poll_interval: Duration,
+}
+
+impl Default for FanotifyMonitorConfig {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        Self {
+            worker_threads: workers,
+            queue_capacity: 256,
+            scan_timeout: Duration::from_secs(10),
+            cache_capacity: 1024,
+            cache_ttl: Duration::from_secs(60),
+            mount_poll_interval: Duration::from_secs(2),
+        }
     }
 }
 
@@ -439,9 +961,15 @@ impl FanotifyPermissionMonitor {
     /// even if `/proc/mounts` is unreadable or incomplete.
     #[cfg(target_os = "linux")]
     pub fn discover_mount_selection() -> MountSelection {
-        let mut selection = match fs::read_to_string("/proc/mounts") {
-            Ok(content) => parse_mount_selection(&content),
-            Err(_) => MountSelection::default(),
+        // mountinfo is preferred: it carries device/root identity for
+        // mark tracking and hot-plug diffing. /proc/mounts is the
+        // fallback for kernels/environments without it.
+        let mut selection = match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(content) => parse_mountinfo_selection(&content),
+            Err(_) => match fs::read_to_string("/proc/mounts") {
+                Ok(content) => parse_mount_selection(&content),
+                Err(_) => MountSelection::default(),
+            },
         };
 
         let mut still_selected = Vec::new();
@@ -462,6 +990,9 @@ impl FanotifyPermissionMonitor {
                     mountpoint: "/".to_string(),
                     fstype: "rootfs".to_string(),
                     options: String::new(),
+                    mount_id: None,
+                    dev: None,
+                    root: None,
                 },
             );
         }
@@ -1147,11 +1678,12 @@ impl FanotifyPermissionMonitor {
             }
             Err(e) => {
                 warn!("fanotify fd scan error for {}: {}", path_str, e);
-                // Fail-closed in Strict mode, fail-open in Protection mode
-                if policy.mode == SecurityMode::Strict {
-                    libc::FAN_DENY
-                } else {
-                    libc::FAN_ALLOW
+                // Fail closed in enforcing modes (Protection and
+                // Strict): a scan error must not become an execution
+                // bypass. Audit returns earlier and never reaches here.
+                match failure_decision(policy.mode, EventFailure::ScanError) {
+                    FailureDecision::Deny => libc::FAN_DENY,
+                    FailureDecision::Allow => libc::FAN_ALLOW,
                 }
             }
         }
@@ -1387,5 +1919,319 @@ proc /proc proc rw 0 0
         assert!(!allow(Path::new("/tmp/payload")));
         // Component-wise: a sibling prefix is not under /run.
         assert!(!allow(Path::new("/run-evil/payload")));
+    }
+}
+
+/// Unit/simulation tests for the pure reliability primitives. These do
+/// not touch the kernel; privileged runtime evidence lives in
+/// `tests/fanotify_tests.rs` and CI's privileged job.
+#[cfg(test)]
+mod reliability_unit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const MOUNTINFO_BASE: &str = "\
+36 35 8:2 / / ext4 rw,relatime shared:1 - ext4 /dev/sda2 rw
+37 36 8:3 / /home ext4 rw,relatime shared:2 - ext4 /dev/sda3 rw
+38 36 0:22 / /proc proc rw,nosuid,nodev,noexec - proc proc rw
+39 36 0:44 / /tmp tmpfs rw,nosuid,nodev - tmpfs tmpfs rw
+";
+
+    fn selected(content: &str) -> Vec<String> {
+        parse_mountinfo_selection(content)
+            .selected
+            .iter()
+            .map(|e| e.mountpoint.clone())
+            .collect()
+    }
+
+    #[test]
+    fn mountinfo_parsing_optional_fields_escapes_and_identity() {
+        let content = "\
+36 35 8:2 / / ext4 rw,relatime shared:1 master:2 - ext4 /dev/sda2 rw
+40 36 8:17 / /media/user/My\\040Drive vfat rw,nosuid - vfat /dev/sdb1 rw
+41 36 8:3 /sub\\011dir /bind ext4 rw - ext4 /dev/sda3 rw
+garbage line
+42 36 0:44 / /tmp tmpfs rw - tmpfs tmpfs rw
+";
+        let entries = parse_mountinfo(content);
+        assert_eq!(entries.len(), 4, "malformed line skipped, rest parsed");
+        let usb = entries
+            .iter()
+            .find(|e| e.mountpoint.contains("My"))
+            .unwrap();
+        assert_eq!(usb.mountpoint, "/media/user/My Drive");
+        assert_eq!(usb.dev.as_deref(), Some("8:17"));
+        assert_eq!(usb.mount_id, Some(40));
+        let bind = entries.iter().find(|e| e.mountpoint == "/bind").unwrap();
+        assert_eq!(bind.root.as_deref(), Some("/sub\tdir"));
+        assert_eq!(
+            selected(content),
+            vec!["/", "/bind", "/media/user/My Drive", "/tmp"]
+        );
+    }
+
+    #[test]
+    fn mountinfo_diff_hotplug_unmount_remount_duplicate() {
+        let base = parse_mountinfo_selection(MOUNTINFO_BASE).selected;
+        // Identical re-read: everything unchanged, nothing re-marked.
+        let diff = diff_selected_mounts(&base, &base.clone());
+        assert!(diff.added.is_empty() && diff.removed.is_empty());
+        assert_eq!(diff.unchanged.len(), base.len());
+
+        // Hot-plug: USB mount appears after startup.
+        let with_usb = format!(
+            "{MOUNTINFO_BASE}50 36 8:33 / /media/user/USB exfat rw,nosuid - exfat /dev/sdc1 rw\n"
+        );
+        let new = parse_mountinfo_selection(&with_usb).selected;
+        let diff = diff_selected_mounts(&base, &new);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].mountpoint, "/media/user/USB");
+        assert!(diff.removed.is_empty());
+
+        // Unmount: /home disappears.
+        let without_home = MOUNTINFO_BASE.replace(
+            "37 36 8:3 / /home ext4 rw,relatime shared:2 - ext4 /dev/sda3 rw\n",
+            "",
+        );
+        let new = parse_mountinfo_selection(&without_home).selected;
+        let diff = diff_selected_mounts(&base, &new);
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].mountpoint, "/home");
+        assert!(diff.added.is_empty());
+
+        // Remount: different filesystem stacked on /home. Old identity
+        // removed, new identity added — the old mark must not be
+        // treated as covering the new mount.
+        let remounted = MOUNTINFO_BASE.replace(
+            "37 36 8:3 / /home ext4 rw,relatime shared:2 - ext4 /dev/sda3 rw",
+            "37 36 0:99 / /home tmpfs rw - tmpfs tmpfs rw",
+        );
+        let new = parse_mountinfo_selection(&remounted).selected;
+        let diff = diff_selected_mounts(&base, &new);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].fstype, "tmpfs");
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].fstype, "ext4");
+    }
+
+    #[test]
+    fn failure_policy_fail_closed_enforcing_allow_audit() {
+        for failure in [
+            EventFailure::ScanError,
+            EventFailure::ScanTimeout,
+            EventFailure::QueueOverflow,
+            EventFailure::WorkerPanic,
+            EventFailure::MalformedEvent,
+            EventFailure::Shutdown,
+        ] {
+            assert_eq!(
+                failure_decision(SecurityMode::Protection, failure),
+                FailureDecision::Deny,
+                "Protection must fail closed on {failure:?}"
+            );
+            assert_eq!(
+                failure_decision(SecurityMode::Strict, failure),
+                FailureDecision::Deny
+            );
+            assert_eq!(
+                failure_decision(SecurityMode::Audit, failure),
+                FailureDecision::Allow
+            );
+        }
+    }
+
+    fn header(event_len: u32, vers: u8, mask: u64, fd: i32, pid: i32) -> [u8; 24] {
+        let mut h = [0u8; 24];
+        h[0..4].copy_from_slice(&event_len.to_le_bytes());
+        h[4] = vers;
+        h[6..8].copy_from_slice(&24u16.to_le_bytes());
+        h[8..16].copy_from_slice(&mask.to_le_bytes());
+        h[16..20].copy_from_slice(&fd.to_le_bytes());
+        h[20..24].copy_from_slice(&pid.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn malformed_event_does_not_abandon_following_events() {
+        let mut buf = Vec::new();
+        // Malformed: event_len too small.
+        buf.extend_from_slice(&header(8, 3, 0x2, 10, 111));
+        // Well-formed permission event after it: must still be parsed
+        // (and therefore answered by the caller).
+        buf.extend_from_slice(&header(24, 3, 0x2, 11, 222));
+        // Overflow event.
+        buf.extend_from_slice(&header(24, 3, FAN_Q_OVERFLOW_MASK, -1, 0));
+        // Bad version with a bogus fd: fd must not be trusted.
+        buf.extend_from_slice(&header(24, 99, 0x2, 12, 333));
+        let events = parse_event_buffer(&buf);
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events[0],
+            ParsedEvent::Malformed {
+                pending_fd: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            ParsedEvent::Permission {
+                fd: 11,
+                pid: 222,
+                mask: 0x2
+            }
+        );
+        assert_eq!(events[2], ParsedEvent::QueueOverflow);
+        assert!(matches!(
+            events[3],
+            ParsedEvent::Malformed {
+                pending_fd: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn truncated_event_reports_pending_fd_for_failure_response() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&header(24, 3, 0x2, 20, 111));
+        // Claims 64 bytes but buffer ends: header complete, fd may be a
+        // real pending event and must be answered, not abandoned.
+        buf.extend_from_slice(&header(64, 3, 0x2, 21, 222));
+        let events = parse_event_buffer(&buf);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[1],
+            ParsedEvent::Malformed {
+                pending_fd: Some(21),
+                ..
+            }
+        ));
+    }
+
+    fn key(ino: u64, ctime: i64) -> FileIdentityKey {
+        FileIdentityKey {
+            dev: 8,
+            ino,
+            size: 100,
+            mtime_sec: 1000,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+            path: "/tmp/payload".to_string(),
+        }
+    }
+
+    fn verdict(risk: u32) -> ScanVerdict {
+        ScanVerdict {
+            risk_score: risk,
+            is_suspicious: risk >= 45,
+            sha256: "abc".to_string(),
+            threat_name: None,
+            severity: Severity::Info,
+            summary: "test".to_string(),
+            rule_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cache_hit_and_replacement_invalidation() {
+        let cache = VerdictCache::new(4, Duration::from_secs(60));
+        let scans = AtomicUsize::new(0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let out = cache.get_or_scan(&key(1, 10), deadline, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(0), true))
+        });
+        assert!(matches!(out, CacheOutcome::Scanned(_)));
+        // Same identity: hit, no rescan.
+        let out = cache.get_or_scan(&key(1, 10), deadline, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(90), true))
+        });
+        assert!(matches!(out, CacheOutcome::Verdict(v) if v.risk_score == 0));
+        // Same path, replaced file (new inode): must rescan.
+        let out = cache.get_or_scan(&key(2, 10), deadline, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(90), true))
+        });
+        assert!(matches!(out, CacheOutcome::Scanned(v) if v.risk_score == 90));
+        // Same inode modified in place (ctime changed, mtime/size
+        // forged back): must rescan.
+        let out = cache.get_or_scan(&key(1, 11), deadline, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(90), true))
+        });
+        assert!(matches!(out, CacheOutcome::Scanned(v) if v.risk_score == 90));
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn cache_bounded_ttl_errors_and_panics_not_cached() {
+        let cache = VerdictCache::new(2, Duration::from_millis(30));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for ino in 1..=3 {
+            cache.get_or_scan(&key(ino, 10), deadline, || Ok((verdict(0), true)));
+        }
+        assert_eq!(cache.len(), 2, "capacity bound enforced");
+        std::thread::sleep(Duration::from_millis(40));
+        let scans = AtomicUsize::new(0);
+        cache.get_or_scan(&key(3, 10), deadline, || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(0), true))
+        });
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "expired entry rescanned");
+
+        let out = cache.get_or_scan(&key(9, 10), deadline, || Err("boom".to_string()));
+        assert!(matches!(out, CacheOutcome::ScanFailed(_)));
+        let out = cache.get_or_scan(&key(9, 10), deadline, || -> Result<_, String> {
+            panic!("scan panic")
+        });
+        assert!(matches!(out, CacheOutcome::ScanFailed(_)));
+        // Key not stuck in-flight after error/panic.
+        let out = cache.get_or_scan(&key(9, 10), deadline, || Ok((verdict(0), true)));
+        assert!(matches!(out, CacheOutcome::Scanned(_)));
+        // Non-cacheable verdicts are returned but not stored.
+        let out = cache.get_or_scan(&key(10, 10), deadline, || Ok((verdict(0), false)));
+        assert!(matches!(out, CacheOutcome::Scanned(_)));
+        let scans2 = AtomicUsize::new(0);
+        cache.get_or_scan(&key(10, 10), deadline, || {
+            scans2.fetch_add(1, Ordering::SeqCst);
+            Ok((verdict(0), false))
+        });
+        assert_eq!(scans2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cache_coalesces_inflight_and_times_out_waiters() {
+        let cache = Arc::new(VerdictCache::new(4, Duration::from_secs(60)));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let owner = {
+            let cache = cache.clone();
+            let scans = scans.clone();
+            std::thread::spawn(move || {
+                cache.get_or_scan(&key(1, 10), Instant::now() + Duration::from_secs(5), || {
+                    scans.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok((verdict(7), true))
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        // Waiter with a short deadline times out (caller denies in
+        // enforcing modes) instead of blocking past its deadline.
+        let out = cache.get_or_scan(
+            &key(1, 10),
+            Instant::now() + Duration::from_millis(50),
+            || Ok((verdict(99), true)),
+        );
+        assert_eq!(out, CacheOutcome::Timeout);
+        // Waiter with enough time coalesces onto the owner's scan.
+        let out = cache.get_or_scan(&key(1, 10), Instant::now() + Duration::from_secs(5), || {
+            Ok((verdict(99), true))
+        });
+        assert!(matches!(out, CacheOutcome::Verdict(v) if v.risk_score == 7));
+        assert!(matches!(owner.join().unwrap(), CacheOutcome::Scanned(_)));
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "one scan for three opens");
     }
 }
