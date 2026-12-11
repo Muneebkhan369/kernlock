@@ -60,8 +60,11 @@ KernLockAllocateZeroed (
     _In_ SIZE_T Size
     )
 {
+#pragma warning(push)
+#pragma warning(disable : 4996) /* dontuse.h deprecation; see above */
     PVOID memory = ExAllocatePoolWithTag(NonPagedPoolNx, Size,
                                          KERNLOCK_POOL_TAG);
+#pragma warning(pop)
     if (memory != NULL) {
         RtlZeroMemory(memory, Size);
     }
@@ -407,7 +410,7 @@ KernLockLoadConfig (
     if (NT_SUCCESS(status)) {
         if (valueType == REG_DWORD && dataLength == (ULONG)sizeof(ULONG)) {
             ULONG value;
-            RtlCopyMemory(&value, data, sizeof(value));
+            RtlCopyMemory(&value, data, (ULONG)sizeof(value));
             if (value == 0 || value == 1) {
                 g_StrictMode = (LONG)value;
             } else {
@@ -515,7 +518,7 @@ KernLockPersistStrictMode (
     }
     RtlInitUnicodeString(&valueName, KERNLOCK_REG_STRICT_MODE);
     status = ZwSetValueKey(keyHandle, &valueName, 0, REG_DWORD,
-                           &value, sizeof(value));
+                           &value, (ULONG)sizeof(value));
     ZwClose(keyHandle);
     return status;
 }
@@ -1024,31 +1027,31 @@ KernLockShouldBlockExecution (
         FILE_STANDARD_INFORMATION standardInfo;
         FILE_ATTRIBUTE_TAG_INFORMATION tagInfo;
 
-        RtlZeroMemory(&internalInfo, sizeof(internalInfo));
+        RtlZeroMemory(&internalInfo, (ULONG)sizeof(internalInfo));
         if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
                                                FltObjects->FileObject,
                                                &internalInfo,
-                                               sizeof(internalInfo),
+                                               (ULONG)sizeof(internalInfo),
                                                FileInternalInformation,
                                                NULL))) {
             requestMsg.FileId = (unsigned __int64)internalInfo.IndexNumber.QuadPart;
         }
 
-        RtlZeroMemory(&volInfo, sizeof(volInfo));
+        RtlZeroMemory(&volInfo, (ULONG)sizeof(volInfo));
         if (NT_SUCCESS(FltQueryVolumeInformationFile(FltObjects->Instance,
                                                      FltObjects->FileObject,
                                                      &volInfo.Info,
-                                                     sizeof(volInfo),
+                                                     (ULONG)sizeof(volInfo),
                                                      FileFsVolumeInformation,
                                                      NULL))) {
             requestMsg.VolumeSerialNumber = volInfo.Info.VolumeSerialNumber;
         }
 
-        RtlZeroMemory(&basicInfo, sizeof(basicInfo));
+        RtlZeroMemory(&basicInfo, (ULONG)sizeof(basicInfo));
         if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
                                                FltObjects->FileObject,
                                                &basicInfo,
-                                               sizeof(basicInfo),
+                                               (ULONG)sizeof(basicInfo),
                                                FileBasicInformation,
                                                NULL))) {
             requestMsg.FileAttributes = basicInfo.FileAttributes;
@@ -1056,11 +1059,11 @@ KernLockShouldBlockExecution (
                 (unsigned __int64)basicInfo.LastWriteTime.QuadPart;
         }
 
-        RtlZeroMemory(&standardInfo, sizeof(standardInfo));
+        RtlZeroMemory(&standardInfo, (ULONG)sizeof(standardInfo));
         if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
                                                FltObjects->FileObject,
                                                &standardInfo,
-                                               sizeof(standardInfo),
+                                               (ULONG)sizeof(standardInfo),
                                                FileStandardInformation,
                                                NULL))) {
             if (standardInfo.EndOfFile.QuadPart > 0) {
@@ -1073,11 +1076,11 @@ KernLockShouldBlockExecution (
          * refuses to vouch for reparse points instead of following
          * the link to a target that may differ from the intercepted
          * execution. */
-        RtlZeroMemory(&tagInfo, sizeof(tagInfo));
+        RtlZeroMemory(&tagInfo, (ULONG)sizeof(tagInfo));
         if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
                                                FltObjects->FileObject,
                                                &tagInfo,
-                                               sizeof(tagInfo),
+                                               (ULONG)sizeof(tagInfo),
                                                FileAttributeTagInformation,
                                                NULL))) {
             requestMsg.FileAttributes |= tagInfo.FileAttributes;
@@ -1098,7 +1101,7 @@ KernLockShouldBlockExecution (
     status = FltSendMessage(g_FilterHandle,
                             &g_ClientPort,
                             &requestMsg,
-                            sizeof(EXECUTION_REQUEST_MSG),
+                            (ULONG)sizeof(EXECUTION_REQUEST_MSG),
                             &responseMsg,
                             &replyLength,
                             &timeout);
