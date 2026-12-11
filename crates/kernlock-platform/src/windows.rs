@@ -1069,17 +1069,18 @@ impl MinifilterClient {
 
                     on_threat(event, alert);
                     if policy.mode == SecurityMode::Audit {
-                        return reply(
+                        reply(
                             ExecutionVerdict::Audit,
                             STATUS_SUCCESS,
                             "Audit: threat observed, execution allowed",
-                        );
+                        )
+                    } else {
+                        reply(
+                            ExecutionVerdict::Block,
+                            STATUS_ACCESS_DENIED,
+                            "Execution blocked by KernLock detection rules",
+                        )
                     }
-                    reply(
-                        ExecutionVerdict::Block,
-                        STATUS_ACCESS_DENIED,
-                        "Execution blocked by KernLock detection rules",
-                    )
                 } else if policy.mode == SecurityMode::Audit {
                     reply(
                         ExecutionVerdict::Audit,

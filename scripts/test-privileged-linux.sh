@@ -111,6 +111,10 @@ run_privileged_suite() {
 # paths below; it is NOT reboot/early-boot/USB evidence (needs a VM).
 # Cleanup trap: never leave the runner enforcing or the package installed.
 installed_cleanup() {
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "::error title=installed-system phase failed::exit $rc; journal: $($SUDO journalctl -u kernlock.service -n 20 --no-pager 2>/dev/null | tail -n 20 | tr '\n' ' ')"
+    fi
     $SUDO systemctl stop kernlock.service 2>/dev/null || true
     $SUDO dpkg --purge kernlock >/dev/null 2>&1 || true
 }

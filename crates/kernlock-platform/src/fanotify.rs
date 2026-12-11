@@ -1141,7 +1141,7 @@ impl FanotifyPermissionMonitor {
             if let Ok(mut guard) = cache.lock() {
                 *guard = Some((Instant::now(), fresh.clone()));
             }
-            return fresh;
+            fresh
         }
         #[cfg(not(target_os = "linux"))]
         {
