@@ -20,6 +20,38 @@ pub enum StorageError {
     Lock,
     #[error("Record not found: {0}")]
     NotFound(String),
+    /// A persisted value failed validation. Corrupt rows are surfaced, never
+    /// silently replaced with a fresh UUID / current timestamp (P14).
+    #[error("Corrupt persisted record: {0}")]
+    Corrupt(String),
+    #[error("Database integrity check failed: {0}")]
+    Integrity(String),
+    #[error("Unsupported database schema version {0} (this build supports up to {1})")]
+    UnsupportedSchema(i64, i64),
+}
+
+pub const SCHEMA_VERSION: i64 = 2;
+
+fn parse_uuid(field: &str, value: &str) -> Result<Uuid, StorageError> {
+    Uuid::parse_str(value)
+        .map_err(|e| StorageError::Corrupt(format!("{field} uuid {value:?}: {e}")))
+}
+fn parse_ts(field: &str, value: &str) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| StorageError::Corrupt(format!("{field} timestamp {value:?}: {e}")))
+}
+fn parse_opt_ts(field: &str, value: Option<String>) -> Result<Option<DateTime<Utc>>, StorageError> {
+    match value {
+        Some(v) => Ok(Some(parse_ts(field, &v)?)),
+        None => Ok(None),
+    }
+}
+fn parse_opt_uuid(field: &str, value: Option<String>) -> Result<Option<Uuid>, StorageError> {
+    match value {
+        Some(v) => Ok(Some(parse_uuid(field, &v)?)),
+        None => Ok(None),
+    }
 }
 
 #[derive(Clone)]
@@ -50,7 +82,16 @@ impl Storage {
     }
 
     fn init_schema(&self) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        // P14: versioned, transactional migrations + integrity verification.
+        // Legacy databases have user_version 0 with tables created by
+        // CREATE TABLE IF NOT EXISTS; v1 stamps that layout, v2 adds the
+        // audit/reconciliation columns below. A newer-than-supported
+        // database is refused rather than silently downgraded.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchema(version, SCHEMA_VERSION));
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -149,7 +190,62 @@ impl Storage {
             );
             ",
         )?;
+        if version < SCHEMA_VERSION {
+            let tx = conn.transaction()?;
+            // v2: reconciliation/audit columns (nullable, backward compatible).
+            for (table, column, decl) in [
+                ("scan_jobs", "failure_reason", "TEXT"),
+                ("quarantine_records", "reconciliation_state", "TEXT"),
+            ] {
+                let exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                    params![table, column],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+                }
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
+        Self::verify_integrity(&conn)?;
         Ok(())
+    }
+
+    fn verify_integrity(conn: &Connection) -> Result<(), StorageError> {
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(StorageError::Integrity(integrity));
+        }
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            return Err(StorageError::Integrity(format!(
+                "foreign key violation in {table}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// Reconcile scan jobs left Running/Queued by a previous daemon process.
+    /// Called on startup before any new scan is accepted; returns count.
+    pub fn reconcile_stale_scans(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let running = serde_json::to_string(&ScanStatus::Running)?;
+        let queued = serde_json::to_string(&ScanStatus::Queued)?;
+        let failed = serde_json::to_string(&ScanStatus::Failed)?;
+        let updated = conn.execute(
+            "UPDATE scan_jobs SET status = ?1, completed_at = ?2,              failure_reason = 'interrupted: daemon restarted before scan completed'              WHERE status IN (?3, ?4)",
+            params![failed, Utc::now().to_rfc3339(), running, queued],
+        )?;
+        Ok(updated)
     }
 
     pub fn add_trusted_key(&self, pubkey_hex: &str) -> Result<(), StorageError> {
@@ -278,10 +374,8 @@ impl Storage {
                 rule_ids_str,
                 metadata_str,
             ) = r?;
-            let id = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4());
-            let timestamp = DateTime::parse_from_rfc3339(&ts_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let id = parse_uuid("id", &id_str)?;
+            let timestamp = parse_ts("timestamp", &ts_str)?;
             let category: EventCategory = serde_json::from_str(&cat_str)?;
             let severity: Severity = serde_json::from_str(&sev_str)?;
             let rule_ids: Vec<String> = serde_json::from_str(&rule_ids_str)?;
@@ -350,11 +444,9 @@ impl Storage {
         for r in rows {
             let (id_s, ev_s, ts_s, sev_s, title, explanation, target, score, status_s, rec) = r?;
             out.push(ThreatAlert {
-                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
-                event_id: Uuid::parse_str(&ev_s).unwrap_or_else(|_| Uuid::new_v4()),
-                timestamp: DateTime::parse_from_rfc3339(&ts_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                id: parse_uuid("id", &id_s)?,
+                event_id: parse_uuid("id", &ev_s)?,
+                timestamp: parse_ts("timestamp", &ts_s)?,
                 severity: serde_json::from_str(&sev_s)?,
                 title,
                 explanation,
@@ -428,21 +520,15 @@ impl Storage {
         match row {
             Some((id_s, orig, vault, sha, mode, size, reason, q_at, r_at, status_s)) => {
                 Ok(QuarantineRecord {
-                    id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                    id: parse_uuid("id", &id_s)?,
                     original_path: orig,
                     vault_path: vault,
                     sha256: sha,
                     original_mode: mode as u32,
                     size_bytes: size as u64,
                     reason,
-                    quarantined_at: DateTime::parse_from_rfc3339(&q_at)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    restored_at: r_at.and_then(|s| {
-                        DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|d| d.with_timezone(&Utc))
-                    }),
+                    quarantined_at: parse_ts("timestamp", &q_at)?,
+                    restored_at: parse_opt_ts("timestamp", r_at)?,
                     status: serde_json::from_str(&status_s)?,
                 })
             }
@@ -475,21 +561,15 @@ impl Storage {
         for r in rows {
             let (id_s, orig, vault, sha, mode, size, reason, q_at, r_at, status_s) = r?;
             out.push(QuarantineRecord {
-                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                id: parse_uuid("id", &id_s)?,
                 original_path: orig,
                 vault_path: vault,
                 sha256: sha,
                 original_mode: mode as u32,
                 size_bytes: size as u64,
                 reason,
-                quarantined_at: DateTime::parse_from_rfc3339(&q_at)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                restored_at: r_at.and_then(|s| {
-                    DateTime::parse_from_rfc3339(&s)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                }),
+                quarantined_at: parse_ts("timestamp", &q_at)?,
+                restored_at: parse_opt_ts("timestamp", r_at)?,
                 status: serde_json::from_str(&status_s)?,
             });
         }
@@ -525,21 +605,15 @@ impl Storage {
         for r in rows {
             let (id_s, orig, vault, sha, mode, size, reason, q_at, r_at, status_s) = r?;
             out.push(QuarantineRecord {
-                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                id: parse_uuid("id", &id_s)?,
                 original_path: orig,
                 vault_path: vault,
                 sha256: sha,
                 original_mode: mode as u32,
                 size_bytes: size as u64,
                 reason,
-                quarantined_at: DateTime::parse_from_rfc3339(&q_at)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                restored_at: r_at.and_then(|s| {
-                    DateTime::parse_from_rfc3339(&s)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                }),
+                quarantined_at: parse_ts("timestamp", &q_at)?,
+                restored_at: parse_opt_ts("timestamp", r_at)?,
                 status: serde_json::from_str(&status_s)?,
             });
         }
@@ -736,17 +810,11 @@ impl Storage {
                 targets_s,
                 threats_s,
             )) => {
-                let id = Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4());
+                let id = parse_uuid("id", &id_s)?;
                 let mode: ScanMode = serde_json::from_str(&mode_s)?;
                 let status: ScanStatus = serde_json::from_str(&status_s)?;
-                let started_at = DateTime::parse_from_rfc3339(&start_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                let completed_at = end_s.and_then(|s| {
-                    DateTime::parse_from_rfc3339(&s)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                });
+                let started_at = parse_ts("timestamp", &start_s)?;
+                let completed_at = parse_opt_ts("timestamp", end_s)?;
                 let target_paths: Vec<String> = serde_json::from_str(&targets_s)?;
                 let threats_list: Vec<FileScanResult> = serde_json::from_str(&threats_s)?;
 
@@ -806,17 +874,11 @@ impl Storage {
                 threats_s,
             ) = r?;
             out.push(ScanJobSummary {
-                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                id: parse_uuid("id", &id_s)?,
                 mode: serde_json::from_str(&mode_s)?,
                 status: serde_json::from_str(&status_s)?,
-                started_at: DateTime::parse_from_rfc3339(&start_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                completed_at: end_s.and_then(|s| {
-                    DateTime::parse_from_rfc3339(&s)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                }),
+                started_at: parse_ts("timestamp", &start_s)?,
+                completed_at: parse_opt_ts("timestamp", end_s)?,
                 files_scanned: scanned as usize,
                 files_skipped: skipped as usize,
                 threats_found: threats as usize,
@@ -875,10 +937,8 @@ impl Storage {
         for r in rows {
             let (id_s, ts_s, threat_name, path, sha256, sev_s, conf_s, score, action, q_id_s) = r?;
             out.push(ThreatRecord {
-                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
-                timestamp: DateTime::parse_from_rfc3339(&ts_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                id: parse_uuid("id", &id_s)?,
+                timestamp: parse_ts("timestamp", &ts_s)?,
                 threat_name,
                 path,
                 sha256,
@@ -886,7 +946,7 @@ impl Storage {
                 confidence: serde_json::from_str(&conf_s)?,
                 risk_score: score as u32,
                 action_taken: action,
-                quarantine_id: q_id_s.and_then(|s| Uuid::parse_str(&s).ok()),
+                quarantine_id: parse_opt_uuid("quarantine_id", q_id_s)?,
             });
         }
         Ok(out)
