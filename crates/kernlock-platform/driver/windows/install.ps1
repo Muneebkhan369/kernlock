@@ -22,7 +22,11 @@ param (
     # String SID (S-1-...) of the daemon service account, e.g. a
     # virtual service account SID. Added to the port DACL and accepted
     # by the driver's connect authentication.
-    [string]$DaemonServiceSid = ""
+    [string]$DaemonServiceSid = "",
+    # Test = test-signed development package (requires testsigning on,
+    # disposable VM only). Production = WHQL-signed; refused while
+    # testsigning is on. Altitude 325000 is a dev placeholder either way.
+    [ValidateSet('Test','Production')][string]$PackageKind = 'Test'
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,8 +48,13 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
 # when available; never warn-and-continue past an unverifiable driver.
 $codeIntegrity = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI" -Name "Testsigning" -ErrorAction SilentlyContinue
 $testSigningOn = $codeIntegrity -and $codeIntegrity.Testsigning -eq 1
-if (-not $testSigningOn) {
-    Write-Warning "Windows Testsigning is not enabled. A test-signed development driver requires 'bcdedit /set testsigning on' followed by a reboot; a production driver must be WHQL attestation signed by Microsoft."
+if ($PackageKind -eq 'Test' -and -not $testSigningOn) {
+    Write-Error "Test package requires testsigning on ('bcdedit /set testsigning on' + reboot, disposable VM only). Refusing to install a test-signed driver that cannot load."
+    exit 1
+}
+if ($PackageKind -eq 'Production' -and $testSigningOn) {
+    Write-Error "Production package refused while testsigning is on; production requires WHQL attestation signing and testsigning off."
+    exit 1
 }
 
 # 3. Locate files — all three package components are required. A missing

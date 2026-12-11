@@ -406,6 +406,22 @@ fn get_system_extension_status() -> SystemExtensionStatus {
     }
 }
 
+/// Activation/deactivation via OSSystemExtensionRequest. The Swift
+/// host (extension/macos/host/SystemExtensionManager.swift) is not yet
+/// linked into this binary (BLOCKED — Apple Endpoint Security
+/// entitlement + signed bundle required to validate), so these return
+/// an honest not-linked error rather than fabricating activation.
+/// Heartbeat remains the only Active signal.
+#[tauri::command]
+fn activate_system_extension() -> Result<String, String> {
+    Err("not_linked: Swift SystemExtension host is not linked into the desktop binary yet; activation requires the Apple Endpoint Security entitlement and a signed bundle (see extension/macos/ACTIVATION_RUNBOOK.md)".to_string())
+}
+
+#[tauri::command]
+fn deactivate_system_extension() -> Result<String, String> {
+    Err("not_linked: Swift SystemExtension host is not linked into the desktop binary yet".to_string())
+}
+
 #[tauri::command]
 fn restart_daemon(app: tauri::AppHandle, state: tauri::State<'_, DaemonState>) -> DaemonStatus {
     shutdown_daemon(&state);
@@ -426,6 +442,8 @@ fn main() {
             get_api_token,
             get_daemon_status,
             get_system_extension_status,
+            activate_system_extension,
+            deactivate_system_extension,
             restart_daemon
         ])
         .build(tauri::generate_context!())

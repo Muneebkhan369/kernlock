@@ -874,10 +874,9 @@ impl MinifilterClient {
             );
         }
 
-        // In Audit mode, observe without blocking
-        if policy.mode == SecurityMode::Audit {
-            return reply(ExecutionVerdict::Audit, STATUS_SUCCESS, "Audit mode active");
-        }
+        // Audit mode scans and records would-block threats, then
+        // allows (handled in the verdict match below). Returning early
+        // here would make Audit observe nothing.
 
         // Reparse point flagged by the driver: refuse to vouch for the
         // link target (see reparse_point_verdict).
@@ -1024,7 +1023,12 @@ impl MinifilterClient {
                         category: EventCategory::Process,
                         severity: res.severity,
                         title: format!(
-                            "Execution Blocked: {}",
+                            "{}: {}",
+                            if policy.mode == SecurityMode::Audit {
+                                "Audit: would block"
+                            } else {
+                                "Execution Blocked"
+                            },
                             res.threat_name
                                 .as_deref()
                                 .unwrap_or("Malicious Windows Executable")
@@ -1035,7 +1039,11 @@ impl MinifilterClient {
                         ),
                         target: file_path_str.clone(),
                         risk_score: res.risk_score,
-                        action_taken: "KernelExecutionBlocked".to_string(),
+                        action_taken: if policy.mode == SecurityMode::Audit {
+                            "AuditObservedWouldBlock".to_string()
+                        } else {
+                            "KernelExecutionBlocked".to_string()
+                        },
                         rule_ids: res.matches.iter().map(|m| m.rule_id.clone()).collect(),
                         metadata: serde_json::json!({
                             "pid": pid,
@@ -1060,11 +1068,23 @@ impl MinifilterClient {
                     };
 
                     on_threat(event, alert);
-
+                    if policy.mode == SecurityMode::Audit {
+                        return reply(
+                            ExecutionVerdict::Audit,
+                            STATUS_SUCCESS,
+                            "Audit: threat observed, execution allowed",
+                        );
+                    }
                     reply(
                         ExecutionVerdict::Block,
                         STATUS_ACCESS_DENIED,
                         "Execution blocked by KernLock detection rules",
+                    )
+                } else if policy.mode == SecurityMode::Audit {
+                    reply(
+                        ExecutionVerdict::Audit,
+                        STATUS_SUCCESS,
+                        "Audit: clean executable observed",
                     )
                 } else {
                     reply(
