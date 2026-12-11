@@ -40,10 +40,27 @@ if [ -z "$TEST_BIN" ] || [ ! -x "$TEST_BIN" ]; then
 fi
 
 if [ -z "$TEST_BIN" ] || [ ! -x "$TEST_BIN" ]; then
+    echo "::error title=Privileged fanotify acceptance failed::fanotify_tests binary not located"
     echo "ERROR: Failed to locate fanotify_tests test runner binary!" >&2
     exit 1
 fi
 echo "==> Found test binary at: $TEST_BIN"
+
+
+# Emit a GitHub Actions error annotation with a bounded, sanitized tail
+# of the failure output, so CI failures are readable via the check-run
+# annotations API without log sign-in. No-op outside Actions (the
+# ::error:: line is harmless plain text locally).
+emit_failure_annotation() {
+    local label="$1"
+    local output="$2"
+    local tail_text
+    tail_text=$(printf '%s' "$output" | tail -n 40 | tail -c 3000)
+    tail_text=${tail_text//'%'/'%25'}
+    tail_text=${tail_text//$'\r'/'%0D'}
+    tail_text=${tail_text//$'\n'/'%0A'}
+    echo "::error title=Privileged fanotify acceptance failed: ${label}::${tail_text}"
+}
 
 # run_and_verify_test <test_name> <evidence_grep> <command...>
 run_and_verify_test() {
@@ -53,15 +70,18 @@ run_and_verify_test() {
     local output
     if ! output=$("$@" "$test_name" --exact --nocapture --test-threads=1 2>&1); then
         echo "$output"
+        emit_failure_annotation "$test_name" "$output"
         echo "ERROR: $test_name failed!" >&2
         exit 1
     fi
     echo "$output"
     if ! echo "$output" | grep -q "test $test_name \.\.\. ok"; then
+        emit_failure_annotation "$test_name did not run/pass" "$output"
         echo "ERROR: $test_name did not run and pass!" >&2
         exit 1
     fi
     if [ -n "$evidence" ] && ! echo "$output" | grep -q "$evidence"; then
+        emit_failure_annotation "$test_name missing evidence marker" "$output"
         echo "ERROR: $test_name passed without required evidence marker: $evidence" >&2
         echo "ERROR: refusing to report this as verified." >&2
         exit 1

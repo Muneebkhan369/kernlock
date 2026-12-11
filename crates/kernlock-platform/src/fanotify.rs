@@ -1295,24 +1295,6 @@ impl FanotifyPermissionMonitor {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn unmark_mount(fd: i32, mountpoint: &str) {
-        if let Ok(c_path) = std::ffi::CString::new(mountpoint) {
-            // Best effort: the mount may already be gone (the kernel
-            // drops its marks on unmount) or the path may no longer
-            // resolve. Tracking removal is what matters.
-            unsafe {
-                libc::fanotify_mark(
-                    fd,
-                    libc::FAN_MARK_REMOVE | libc::FAN_MARK_MOUNT,
-                    libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM,
-                    libc::AT_FDCWD,
-                    c_path.as_ptr(),
-                );
-            }
-        }
-    }
-
     /// Mark one mount. `EINVAL` on the exec mask means the
     /// kernel/filesystem lacks `FAN_OPEN_EXEC_PERM`: fall back to
     /// open-perm only and report `OpenOnly` (execution there is not
@@ -1418,16 +1400,16 @@ impl FanotifyPermissionMonitor {
             (tracked, shared.exec_supported)
         };
         let diff = diff_selected_mounts(&previously_tracked, &selection.selected);
-        let new_mountpoints: HashSet<&str> = selection
-            .selected
-            .iter()
-            .map(|e| e.mountpoint.as_str())
-            .collect();
 
         for removed in &diff.removed {
-            if !new_mountpoints.contains(removed.mountpoint.as_str()) {
-                Self::unmark_mount(fd, &removed.mountpoint);
-            }
+            // Never unmark a removed mount by path: after unmount the
+            // path resolves to the parent mount, so FAN_MARK_REMOVE
+            // would strip the parent's mark (e.g. unmounting /mnt/b
+            // unmarking /). The kernel drops a mount's fanotify marks
+            // when it is unmounted; if the mount still exists but
+            // became ineligible, its mark simply keeps answering
+            // events, which is extra coverage, not a gap. Untracking
+            // is the correct and only action here.
             info!(
                 "fanotify mount removed from coverage tracking: {}",
                 removed.describe()
@@ -2487,6 +2469,85 @@ impl FanotifyPermissionMonitor {
         })
     }
 
+    /// Certain detections that deny regardless of aggregate score:
+    /// exact-hash and byte-pattern signature matches. Heuristic-only
+    /// matches (entropy, format anomalies, path rules) deny only when
+    /// the aggregate risk reaches the policy threshold — otherwise a
+    /// high-entropy system library would be denied on open/exec under
+    /// whole-system marking, breaking the host.
+    #[cfg(target_os = "linux")]
+    fn verdict_denies(risk_score: u32, rule_ids: &[String], threshold: u32) -> bool {
+        risk_score >= threshold
+            || rule_ids.iter().any(|id| {
+                id.starts_with("KL-HASH-")
+                    || id.starts_with("KL-BUNDLE-HASH-")
+                    || id.starts_with("KL-SIG-")
+            })
+    }
+
+    /// Whether an open-perm (non-exec) event warrants a full scan.
+    /// Whole-system FAN_OPEN_PERM fires for every file open on the
+    /// host; scanning every data file end-to-end floods the bounded
+    /// worker queue and denies legitimate opens on timeout/overflow.
+    /// Exec-perm events always scan. Open-perm scans executable
+    /// content: exec bit set, ELF/MZ/Mach-O/shebang magic, or a
+    /// script/executable extension. Data files are covered by the
+    /// watcher/daemon scanning, not by blocking their open.
+    #[cfg(target_os = "linux")]
+    fn open_perm_warrants_scan(event_fd: i32, mode: libc::mode_t, path: &Path) -> bool {
+        if mode & 0o111 != 0 {
+            return true;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext = ext.to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "py"
+                    | "pl"
+                    | "rb"
+                    | "js"
+                    | "ps1"
+                    | "bat"
+                    | "cmd"
+                    | "exe"
+                    | "dll"
+                    | "so"
+                    | "elf"
+                    | "bin"
+                    | "com"
+                    | "scr"
+                    | "jar"
+                    | "php"
+            ) {
+                return true;
+            }
+        }
+        let mut magic = [0u8; 4];
+        let n = unsafe {
+            libc::pread(
+                event_fd,
+                magic.as_mut_ptr() as *mut libc::c_void,
+                magic.len(),
+                0,
+            )
+        };
+        if n < 2 {
+            // Unreadable/short: scan anyway (fail toward inspection).
+            return true;
+        }
+        let m = &magic[..n as usize];
+        m.starts_with(b"\x7fELF")
+            || m.starts_with(b"MZ")
+            || m.starts_with(b"#!")
+            || m == [0xfe, 0xed, 0xfa, 0xce]
+            || m == [0xce, 0xfa, 0xed, 0xfe]
+            || m == [0xfe, 0xed, 0xfa, 0xcf]
+            || m == [0xcf, 0xfa, 0xed, 0xfe]
+            || m == [0xca, 0xfe, 0xba, 0xbe]
+    }
+
     /// Evaluate one permission event. The threat callback payload is
     /// returned, not fired, so the caller fires it only if its
     /// response actually wins the claim race.
@@ -2530,6 +2591,38 @@ impl FanotifyPermissionMonitor {
         }
         // 4. Audit mode observes without blocking.
         if policy.mode == SecurityMode::Audit {
+            return allow;
+        }
+
+        // 4b. File type: directories, FIFOs, sockets and devices
+        // cannot be executed and scanning them errors (EISDIR/ESPIPE),
+        // which under whole-system marking denied every directory
+        // open on the host. Allow non-regular opens; an exec-perm
+        // event carrying a non-regular file is anomalous, so deny.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(event_fd, &mut stat) } < 0 {
+            let failure = EventFailure::ScanError;
+            return EvalOutcome {
+                decision: match failure_decision(policy.mode, failure) {
+                    FailureDecision::Deny => libc::FAN_DENY,
+                    FailureDecision::Allow => libc::FAN_ALLOW,
+                },
+                threat: None,
+                failure: Some(failure),
+            };
+        }
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            if is_exec {
+                return EvalOutcome {
+                    decision: libc::FAN_DENY,
+                    threat: None,
+                    failure: Some(EventFailure::ScanError),
+                };
+            }
+            return allow;
+        }
+        // 4c. Open-perm gating to executable content (see helper).
+        if !is_exec && !Self::open_perm_warrants_scan(event_fd, stat.st_mode, &real_path) {
             return allow;
         }
 
@@ -2598,7 +2691,11 @@ impl FanotifyPermissionMonitor {
             return allow;
         }
 
-        if verdict.is_suspicious || verdict.risk_score >= policy.auto_quarantine_threshold {
+        if Self::verdict_denies(
+            verdict.risk_score,
+            &verdict.rule_ids,
+            policy.auto_quarantine_threshold,
+        ) {
             let action = if is_exec {
                 "KernelExecutionBlocked"
             } else {
@@ -3014,6 +3111,107 @@ mod reliability_unit_tests {
             .iter()
             .map(|e| e.mountpoint.clone())
             .collect()
+    }
+
+    #[test]
+    fn verdict_denies_certain_signatures_and_threshold_only() {
+        // Entropy/heuristic-only match below threshold must not deny
+        // (whole-system marking would break legitimate system files).
+        assert!(!FanotifyPermissionMonitor::verdict_denies(
+            45,
+            &["KL-HEUR-ENTROPY".to_string()],
+            85
+        ));
+        assert!(!FanotifyPermissionMonitor::verdict_denies(
+            60,
+            &["KL-ELF-WX-SEGMENT".to_string()],
+            85
+        ));
+        // Certain signatures deny regardless of score.
+        assert!(FanotifyPermissionMonitor::verdict_denies(
+            10,
+            &["KL-SIG-EICAR".to_string()],
+            85
+        ));
+        assert!(FanotifyPermissionMonitor::verdict_denies(
+            10,
+            &["KL-HASH-EICAR-Standard-AV-Test-File".to_string()],
+            85
+        ));
+        // Aggregate risk at threshold denies.
+        assert!(FanotifyPermissionMonitor::verdict_denies(85, &[], 85));
+        assert!(!FanotifyPermissionMonitor::verdict_denies(0, &[], 85));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_open_perm_is_allowed_not_scan_error_denied() {
+        // Regression: under whole-system marking every directory open
+        // previously hit scan-error -> FAN_DENY in Protection mode.
+        let dir = std::env::temp_dir();
+        let file = std::fs::File::open(&dir).expect("open temp dir");
+        use std::os::unix::io::AsRawFd;
+        let policy = PolicyConfig {
+            mode: SecurityMode::Protection,
+            ..Default::default()
+        };
+        let rules = RuleEngine::builtin();
+        let decision = FanotifyPermissionMonitor::evaluate_event(
+            file.as_raw_fd(),
+            999_999,
+            1,
+            libc::FAN_OPEN_PERM,
+            Path::new("/nonexistent-vault"),
+            &policy,
+            &rules,
+            &|_e, _a| panic!("directory open must not raise a threat"),
+        );
+        assert_eq!(decision, libc::FAN_ALLOW);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_perm_gating_scans_executable_content_only() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("kl-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("notes.txt");
+        std::fs::File::create(&data)
+            .unwrap()
+            .write_all(b"plain data, not executable content at all")
+            .unwrap();
+        let f = std::fs::File::open(&data).unwrap();
+        assert!(!FanotifyPermissionMonitor::open_perm_warrants_scan(
+            f.as_raw_fd(),
+            0o100644,
+            &data
+        ));
+        // Exec bit warrants scan regardless of content/extension.
+        assert!(FanotifyPermissionMonitor::open_perm_warrants_scan(
+            f.as_raw_fd(),
+            0o100755,
+            &data
+        ));
+        // ELF magic warrants scan even without exec bit.
+        let elf = dir.join("payload.dat");
+        std::fs::File::create(&elf)
+            .unwrap()
+            .write_all(b"\x7fELF\x02\x01\x01\x00rest")
+            .unwrap();
+        let f = std::fs::File::open(&elf).unwrap();
+        assert!(FanotifyPermissionMonitor::open_perm_warrants_scan(
+            f.as_raw_fd(),
+            0o100644,
+            &elf
+        ));
+        // Script extension warrants scan.
+        assert!(FanotifyPermissionMonitor::open_perm_warrants_scan(
+            f.as_raw_fd(),
+            0o100644,
+            Path::new("/tmp/run.sh")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
