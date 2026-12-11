@@ -15,9 +15,26 @@ typedef enum _EXECUTION_VERDICT {
     VerdictAudit = 2
 } EXECUTION_VERDICT;
 
+/* Port connection context protocol.
+ * Version 2 adds ConnectionKind so health probes cannot disturb a live
+ * production connection. Version 1 (no kind field, Reserved==0) is
+ * treated as a production connection for backward compatibility.
+ *   Version: 2 = current, 1 = legacy production-only
+ *   ConnectionKind: 0 = production, 1 = health probe (must not change
+ *     g_StrictMode, must not replace g_ClientPort, must not clear it
+ *     on disconnect)
+ * Invalid version, unknown kind, NULL context or a short context must
+ * be rejected WITHOUT resetting g_StrictMode (previously any of those
+ * silently reset Strict mode to 0, i.e. fail-open). */
+#define KERNLOCK_PORT_CONTEXT_VERSION 2
+#define KERNLOCK_PORT_CONTEXT_VERSION_LEGACY 1
+#define KERNLOCK_CONNECTION_PRODUCTION 0
+#define KERNLOCK_CONNECTION_PROBE 1
+
 typedef struct _KERNLOCK_PORT_CONTEXT {
-    unsigned long Version;    // Context version: 1
-    unsigned long StrictMode; // 1 for Strict mode (fail-closed on disconnect/timeout), 0 for Protection/Audit
+    unsigned long Version;        // Context version: 2 (1 = legacy)
+    unsigned long StrictMode;     // 1 for Strict mode (fail-closed on disconnect/timeout), 0 for Protection/Audit
+    unsigned long ConnectionKind; // 0 = production, 1 = health probe (v2 only)
     unsigned long Reserved;
 } KERNLOCK_PORT_CONTEXT, *PKERNLOCK_PORT_CONTEXT;
 
