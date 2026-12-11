@@ -840,15 +840,16 @@ impl MinifilterClient {
                             break;
                         }
 
-                        // Validate message ID integrity
-                        let header_msg_id = msg.data.header.message_id;
-                        if header_msg_id != msg.message_id {
-                            tracing::warn!(
-                                "Packet ID mismatch: header {} != message {}",
-                                header_msg_id,
-                                msg.message_id
-                            );
-                        }
+                        // Do NOT compare msg.data.header.message_id with
+                        // msg.message_id: they are different namespaces —
+                        // the driver's own InterlockedIncrement counter vs
+                        // Filter Manager's outer message ID — so a
+                        // comparison here always warns and proves nothing.
+                        // Integrity is enforced by the driver, which
+                        // checks the reply's inner MessageId against the
+                        // request it sent (kernlock_filter.c), and by
+                        // evaluate_request, which echoes the inner ID.
+                        let _ = msg.data.header.message_id;
 
                         let policy = get_policy();
                         // Dynamic policy sync: update driver if mode changed after initial handshake

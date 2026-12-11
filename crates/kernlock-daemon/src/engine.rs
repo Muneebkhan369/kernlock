@@ -811,6 +811,7 @@ impl KernLockEngine {
     }
 
     pub fn update_policy(&self, mut policy: PolicyConfig) -> Result<PolicyConfig> {
+        policy.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
         policy.updated_at = Utc::now();
         self.storage.save_policy(&policy)?;
         self.record_system_event(

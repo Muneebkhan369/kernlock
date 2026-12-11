@@ -420,11 +420,15 @@ async fn update_policy(
     State(state): State<AppState>,
     Json(policy): Json<PolicyConfig>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    state
-        .engine
-        .update_policy(policy)
-        .map(Json)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    // Validation failures are client errors (400), not server errors.
+    state.engine.update_policy(policy).map(Json).map_err(|e| {
+        let status = if e.to_string().starts_with("invalid policy") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        err_resp(status, e.to_string())
+    })
 }
 
 async fn list_rules(State(state): State<AppState>) -> impl IntoResponse {

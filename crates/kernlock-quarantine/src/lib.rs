@@ -192,6 +192,67 @@ impl QuarantineManager {
         &self.vault_dir
     }
 
+    /// Validate a DB-stored vault path before acting on it. The record's
+    /// `vault_path` is trusted at intake, but a tampered/compromised
+    /// SQLite DB could point it at an arbitrary file — restore/delete
+    /// must never operate on a path outside the vault. Vault files are
+    /// direct children (`{uuid}.locked`) of the canonical vault dir, so
+    /// the canonical parent must equal the vault dir exactly.
+    fn contained_vault_path(&self, vault_path: &Path) -> Result<PathBuf, QuarantineError> {
+        if !vault_path.is_absolute() {
+            return Err(QuarantineError::SymlinkRejected(format!(
+                "vault path is not absolute: {}",
+                vault_path.display()
+            )));
+        }
+        let parent = vault_path.parent().ok_or_else(|| {
+            QuarantineError::SymlinkRejected(format!(
+                "vault path has no parent: {}",
+                vault_path.display()
+            ))
+        })?;
+        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+            QuarantineError::SymlinkRejected(format!(
+                "cannot canonicalize vault parent {}: {e}",
+                parent.display()
+            ))
+        })?;
+        if canonical_parent != self.vault_dir {
+            return Err(QuarantineError::SymlinkRejected(format!(
+                "vault path escapes the quarantine vault: {}",
+                vault_path.display()
+            )));
+        }
+        if vault_path.file_name().is_none() {
+            return Err(QuarantineError::SymlinkRejected(format!(
+                "vault path has no file name: {}",
+                vault_path.display()
+            )));
+        }
+        Ok(canonical_parent.join(vault_path.file_name().unwrap()))
+    }
+
+    /// Refuse to create/restore through a symlinked parent directory.
+    /// `create_dir_all` follows symlinks, so a parent component swapped
+    /// for a symlink after quarantine could redirect the restored
+    /// (known-malicious) file outside its original location. Every
+    /// existing ancestor must be a real directory.
+    fn ensure_parent_has_no_symlink(parent: &Path) -> Result<(), QuarantineError> {
+        let mut current = PathBuf::new();
+        for component in parent.components() {
+            current.push(component.as_os_str());
+            if let Ok(meta) = fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(QuarantineError::SymlinkRejected(format!(
+                        "parent directory component is a symlink: {}",
+                        current.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn quarantine_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -438,7 +499,22 @@ impl QuarantineManager {
         }
 
         let mut record = self.storage.get_quarantine(id)?;
-        let vault_path = PathBuf::from(&record.vault_path);
+        // Never trust a DB-stored vault path blindly: it must stay inside
+        // the vault (see contained_vault_path). Roll back if it escapes.
+        let vault_path = match self.contained_vault_path(&PathBuf::from(&record.vault_path)) {
+            Ok(p) => p,
+            Err(e) => {
+                let cause = e.to_string();
+                self.rollback_restoring_to_quarantined(
+                    &record,
+                    "check_vault_containment",
+                    cause,
+                    &PathBuf::from(&record.vault_path),
+                    inject,
+                )?;
+                return Err(e);
+            }
+        };
         let orig_path = PathBuf::from(&record.original_path);
 
         match fs::symlink_metadata(&orig_path) {
@@ -532,6 +608,18 @@ impl QuarantineManager {
         }
 
         if let Some(parent) = orig_path.parent() {
+            // Refuse a symlinked parent before create_dir_all follows it.
+            if let Err(e) = Self::ensure_parent_has_no_symlink(parent) {
+                let cause = e.to_string();
+                self.rollback_restoring_to_quarantined(
+                    &record,
+                    "check_destination_parent_symlink",
+                    cause,
+                    &vault_path,
+                    inject,
+                )?;
+                return Err(e);
+            }
             if let Err(e) = fs::create_dir_all(parent) {
                 let cause = format!(
                     "failed creating parent directory for destination {}: {e}",
@@ -740,7 +828,9 @@ impl QuarantineManager {
             return Err(QuarantineError::InvalidState(id.to_string()));
         }
 
-        let vault_path = PathBuf::from(&record.vault_path);
+        // Never delete a path the DB claims is in the vault unless it is
+        // actually a direct child of the canonical vault dir.
+        let vault_path = self.contained_vault_path(&PathBuf::from(&record.vault_path))?;
         let deleting_path = self.vault_dir.join(format!(".deleting_{}.locked", id));
 
         // Step 1: Mark record as `Deleting` using strict atomic CAS from Quarantined.

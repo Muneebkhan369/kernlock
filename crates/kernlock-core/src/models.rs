@@ -244,11 +244,61 @@ impl Default for PolicyConfig {
 }
 
 impl PolicyConfig {
+    /// Component-boundary exclusion: `/tmp` excludes `/tmp/x` but NOT
+    /// `/tmp-evil` (the previous naive `starts_with` prefix match did,
+    /// so an attacker could escape exclusion — or, worse, a legitimate
+    /// exclusion silently covered unrelated paths).
     pub fn is_path_excluded<P: AsRef<std::path::Path>>(&self, path: P) -> bool {
-        let p_str = path.as_ref().to_string_lossy();
-        self.excluded_paths
-            .iter()
-            .any(|excl| !excl.is_empty() && p_str.starts_with(excl))
+        let p = path.as_ref().to_string_lossy();
+        self.excluded_paths.iter().any(|excl| {
+            if excl.is_empty() {
+                return false;
+            }
+            let excl = excl.trim_end_matches('/');
+            p.as_ref() == excl || p.starts_with(&format!("{excl}/"))
+        })
+    }
+
+    /// Server-side policy validation. The frontend clamps these values,
+    /// but a direct authenticated API call could previously set a
+    /// threshold of 0 (quarantine everything) or >100 (never
+    /// auto-quarantine in Protection/Strict mode), a 0/huge scan cap,
+    /// relative watch/excluded paths, or malformed hashes — silently
+    /// neutering protection. Rejected here before anything is saved.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=100).contains(&self.auto_quarantine_threshold) {
+            return Err(format!(
+                "invalid policy: auto_quarantine_threshold must be 1..=100, got {}",
+                self.auto_quarantine_threshold
+            ));
+        }
+        if !(1..=1024).contains(&self.max_scan_file_size_mb) {
+            return Err(format!(
+                "invalid policy: max_scan_file_size_mb must be 1..=1024, got {}",
+                self.max_scan_file_size_mb
+            ));
+        }
+        for p in self.watch_paths.iter().chain(self.excluded_paths.iter()) {
+            if p.is_empty() || !std::path::Path::new(p).is_absolute() {
+                return Err(format!(
+                    "invalid policy: watch/excluded paths must be absolute, got {p:?}"
+                ));
+            }
+        }
+        for h in &self.excluded_hashes {
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(
+                    "invalid policy: excluded_hashes must be 64-char hex SHA-256 values"
+                        .to_string(),
+                );
+            }
+        }
+        if self.excluded_processes.iter().any(|p| p.is_empty()) {
+            return Err(
+                "invalid policy: excluded_processes must not contain empty entries".to_string(),
+            );
+        }
+        Ok(())
     }
 }
 
