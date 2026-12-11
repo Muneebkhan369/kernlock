@@ -79,7 +79,7 @@ rules:
     severity: critical
     score: 98
     case_insensitive: false
-    pattern: "rm\\s+(-[a-zA-Z]*[rf][a-zA-Z]*\\s+)+(--no-preserve-root\\s+)?(/\\s*$|/\\*|/etc|/usr|/var|/boot)|dd\\s+if=/dev/(zero|urandom)\\s+of=/dev/[sh]d[a-z]"
+    pattern: "rm\\s+(-[a-zA-Z]*[rf][a-zA-Z]*\\s+)+(--no-preserve-root\\s+)?(/\\s*$|/\\*|/(etc|usr|var|boot)(/\\*|\\s|$))|dd\\s+if=/dev/(zero|urandom)\\s+of=/dev/[sh]d[a-z]"
     explanation: "Attempts destructive deletion of critical system directories or raw block devices."
     remediation: "Block execution immediately and verify operator intent."
     tags: ["impact", "t1485"]
