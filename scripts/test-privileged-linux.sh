@@ -113,7 +113,7 @@ run_privileged_suite() {
 installed_cleanup() {
     rc=$?
     if [ $rc -ne 0 ]; then
-        echo "::error title=installed-system phase failed::exit $rc last_cmd=${KERNLOCK_LAST_CMD:-unknown}; journal: $($SUDO journalctl -u kernlock.service -n 20 --no-pager 2>/dev/null | tail -n 20 | tr '\n' ' ')"
+        echo "::error title=installed-system phase failed::exit $rc stage=$(cat /tmp/kernlock-stage 2>/dev/null) last_cmd=${KERNLOCK_LAST_CMD:-unknown} pylog: $(tail -n 15 /tmp/kernlock-installed-py.log 2>/dev/null | tr '\n' ' ' | tail -c 1500) journal: $($SUDO journalctl -u kernlock.service -n 8 --no-pager 2>/dev/null | tail -n 8 | tr '\n' ' ' | tail -c 1200)"
     fi
     # Cleanup must work even when a test failed: stop enforcement,
     # unmask (masking test), purge package/state, remove fixtures.
@@ -189,12 +189,14 @@ run_installed_system_phase() {
     dpkg-deb -I "$DEB" | grep -q "Depends:" || { echo "ERROR: control lacks Depends" >&2; exit 1; }
     trap installed_cleanup EXIT
     trap 'KERNLOCK_LAST_CMD=$BASH_COMMAND' DEBUG
+    echo install > /tmp/kernlock-stage
     echo "==> Installing $DEB"
     $SUDO dpkg -i "$DEB"
     $SUDO systemctl is-enabled kernlock.service
     $SUDO systemctl is-active kernlock.service
     [ "$(stat -c %a /var/lib/kernlock)" = "700" ] || { echo "ERROR: /var/lib/kernlock not 0700" >&2; exit 1; }
     [ "$(stat -c %U /usr/bin/kernlock)" = "root" ] || { echo "ERROR: binary not root-owned" >&2; exit 1; }
+    echo ns-cap-check > /tmp/kernlock-stage
     MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
     DAEMON_NS=$($SUDO readlink "/proc/$MAINPID/ns/mnt")
     HOST_NS=$($SUDO readlink /proc/1/ns/mnt)
@@ -202,12 +204,15 @@ run_installed_system_phase() {
     [ "$DAEMON_NS" = "$HOST_NS" ] || { echo "ERROR: daemon in private mount namespace ($DAEMON_NS != $HOST_NS); fanotify would not cover host" >&2; exit 1; }
     CAPEFF=$($SUDO awk '/^CapEff:/{print $2}' "/proc/$MAINPID/status")
     python3 -c "import sys; c=int(sys.argv[1],16); assert c>>21 & 1, 'CAP_SYS_ADMIN missing'; assert not (c>>19 & 1), 'CAP_SYS_PTRACE must not be granted'; print('[EVIDENCE] CapEff ok: SYS_ADMIN present, SYS_PTRACE absent')" "$CAPEFF"
+    echo api-fresh > /tmp/kernlock-stage
     assert_api_blocking fresh
+    echo upgrade > /tmp/kernlock-stage
     echo "==> Upgrade (reinstall same .deb): prerm upgrade must not stop/disable"
     $SUDO dpkg -i "$DEB"
     $SUDO systemctl is-enabled kernlock.service >/dev/null
     $SUDO systemctl is-active kernlock.service >/dev/null
     assert_api_blocking after-upgrade
+    echo kill9 > /tmp/kernlock-stage
     echo "==> Restart + kill -9 recovery"
     $SUDO systemctl restart kernlock.service
     $SUDO systemctl is-active kernlock.service >/dev/null
@@ -222,6 +227,7 @@ run_installed_system_phase() {
     [ "$NEW_PID" != "0" ] && [ "$NEW_PID" != "$OLD_PID" ] || { echo "ERROR: no new MainPID after kill-9 (old=$OLD_PID new=$NEW_PID)" >&2; exit 1; }
     echo "[EVIDENCE] kill-9 recovery: MainPID $OLD_PID -> $NEW_PID"
     assert_api_blocking after-kill9
+    echo stop-check > /tmp/kernlock-stage
     echo "==> Stopped daemon must not report Active (API unreachable)"
     $SUDO systemctl stop kernlock.service
     if curl -sf --max-time 3 http://127.0.0.1:17420/api/health >/dev/null 2>&1; then
@@ -229,12 +235,14 @@ run_installed_system_phase() {
     fi
     $SUDO systemctl start kernlock.service
     assert_api_blocking after-restart
+    echo remove-purge > /tmp/kernlock-stage
     echo "==> Remove + purge"
     $SUDO dpkg -r kernlock
     [ ! -e /usr/bin/kernlock ] || { echo "ERROR: binary remains after remove" >&2; exit 1; }
     [ -d /var/lib/kernlock ] || { echo "ERROR: state dir should survive remove" >&2; exit 1; }
     $SUDO dpkg --purge kernlock
     [ ! -e /var/lib/kernlock ] || { echo "ERROR: state dir remains after purge" >&2; exit 1; }
+    echo mask > /tmp/kernlock-stage
     echo "==> Masked-unit maintainer-script behaviour"
     $SUDO systemctl mask kernlock.service
     $SUDO dpkg -i "$DEB"
