@@ -79,6 +79,15 @@ export interface PlatformCapabilities {
   capabilities: CapabilityStatus[];
 }
 
+export interface DefinitionStatus {
+  version: string;
+  last_updated: string;
+  rule_count: number;
+  hash_signature_count: number;
+  byte_signature_count: number;
+  official_public_key: string;
+}
+
 export interface PolicyConfig {
   mode: SecurityMode;
   auto_quarantine_threshold: number;

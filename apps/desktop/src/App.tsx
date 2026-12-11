@@ -22,6 +22,7 @@ import {
 import { api, getApiToken, getDaemonStatus, setApiToken } from "./api";
 import type {
   CommandAnalysisResult,
+  DefinitionStatus,
   DetectionRuleDef,
   PersistenceEntry,
   PolicyConfig,
@@ -304,11 +305,16 @@ export default function App() {
     setCheckingUpdates(true);
     setUpdateStatusMsg(null);
     try {
-      // Simulate cryptographic check against trusted release channel
-      await new Promise((r) => setTimeout(r, 1200));
-      const loadedRules = rules.length > 0 ? rules.length : 14;
+      // Real check against the daemon's loaded definitions. This reports
+      // what the daemon actually has loaded; it does not simulate a
+      // cryptographic verification or a remote update check.
+      const defs: DefinitionStatus = await api.getDefinitionsStatus();
       setUpdateStatusMsg(
-        `Threat signatures are up to date. Version 2026.11.12-release (Verified Ed25519 signature, ${loadedRules} heuristic rules, 8 byte signatures, 4 hash families active).`
+        `Definitions loaded from the daemon. Version ${defs.version} (${defs.rule_count} rules, ${defs.hash_signature_count} hash signatures, ${defs.byte_signature_count} byte signatures), last updated ${defs.last_updated}. No remote update check is performed.`
+      );
+    } catch (err) {
+      setUpdateStatusMsg(
+        `Could not check definitions: ${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
       setCheckingUpdates(false);
