@@ -158,27 +158,58 @@ CONST FLT_REGISTRATION FilterRegistration = {
 /* ------------------------------------------------------------------ */
 
 static NTSTATUS
-KernLockBuildWellKnownSids (VOID)
+KernLockBuildSid (
+    _In_ UCHAR SubAuthorityCount,
+    _In_ ULONG SubAuthority0,
+    _In_ ULONG SubAuthority1,
+    _Outptr_ PSID *Sid
+    )
 {
+    /* Built manually: RtlAllocateAndInitializeSid is declared
+     * dllimport in current WDK headers but not exported by the
+     * import library (LNK2019 in CI). RtlInitializeSid +
+     * RtlSubAuthoritySid are the documented equivalents. */
     SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    ULONG sidLength = RtlLengthRequiredSid(SubAuthorityCount);
+    PSID sid = KernLockAllocateZeroed(sidLength);
     NTSTATUS status;
 
-    status = RtlAllocateAndInitializeSid(&ntAuthority,
-                                         1,
-                                         SECURITY_LOCAL_SYSTEM_RID,
-                                         0, 0, 0, 0, 0, 0, 0,
-                                         &g_SystemSid);
+    *Sid = NULL;
+    if (sid == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = RtlInitializeSid(sid, &ntAuthority, SubAuthorityCount);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(sid, KERNLOCK_POOL_TAG);
+        return status;
+    }
+    *RtlSubAuthoritySid(sid, 0) = SubAuthority0;
+    if (SubAuthorityCount > 1) {
+        *RtlSubAuthoritySid(sid, 1) = SubAuthority1;
+    }
+    if (!RtlValidSid(sid)) {
+        ExFreePoolWithTag(sid, KERNLOCK_POOL_TAG);
+        return STATUS_INVALID_SID;
+    }
+    *Sid = sid;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+KernLockBuildWellKnownSids (VOID)
+{
+    NTSTATUS status;
+
+    /* S-1-5-18 (LocalSystem) */
+    status = KernLockBuildSid(1, SECURITY_LOCAL_SYSTEM_RID, 0, &g_SystemSid);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = RtlAllocateAndInitializeSid(&ntAuthority,
-                                         2,
-                                         SECURITY_BUILTIN_DOMAIN_RID,
-                                         DOMAIN_ALIAS_RID_ADMINS,
-                                         0, 0, 0, 0, 0, 0,
-                                         &g_AdminsSid);
+    /* S-1-5-32-544 (BUILTIN\Administrators) */
+    status = KernLockBuildSid(2, SECURITY_BUILTIN_DOMAIN_RID,
+                              DOMAIN_ALIAS_RID_ADMINS, &g_AdminsSid);
     if (!NT_SUCCESS(status)) {
-        ExFreePool(g_SystemSid);
+        ExFreePoolWithTag(g_SystemSid, KERNLOCK_POOL_TAG);
         g_SystemSid = NULL;
         return status;
     }
@@ -1214,11 +1245,11 @@ KernLockFilterUnload (
         g_DaemonServiceSid = NULL;
     }
     if (g_SystemSid != NULL) {
-        ExFreePool(g_SystemSid);
+        ExFreePoolWithTag(g_SystemSid, KERNLOCK_POOL_TAG);
         g_SystemSid = NULL;
     }
     if (g_AdminsSid != NULL) {
-        ExFreePool(g_AdminsSid);
+        ExFreePoolWithTag(g_AdminsSid, KERNLOCK_POOL_TAG);
         g_AdminsSid = NULL;
     }
     /* Persisted StrictMode is deliberately retained across unload so
@@ -1250,9 +1281,9 @@ DriverEntry (
     if (!NT_SUCCESS(status)) {
         DbgPrint("KernLock: configuration load failed (0x%08lx), not loading\n",
                  (ULONG)status);
-        ExFreePool(g_SystemSid);
+        ExFreePoolWithTag(g_SystemSid, KERNLOCK_POOL_TAG);
         g_SystemSid = NULL;
-        ExFreePool(g_AdminsSid);
+        ExFreePoolWithTag(g_AdminsSid, KERNLOCK_POOL_TAG);
         g_AdminsSid = NULL;
         if (g_DaemonServiceSid != NULL) {
             ExFreePoolWithTag(g_DaemonServiceSid, KERNLOCK_POOL_TAG);
