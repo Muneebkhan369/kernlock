@@ -9,7 +9,20 @@
 
 [CmdletBinding()]
 param (
-    [string]$DriverPath = $PSScriptRoot
+    [string]$DriverPath = $PSScriptRoot,
+    # Persisted Strict mode the driver starts in (fail-closed before
+    # the daemon connects). Default on; pass -StrictMode:$false only
+    # for a deliberate Protection/Audit deployment.
+    [bool]$StrictMode = $true,
+    # Full path of the daemon executable. If set, only that image may
+    # connect to the driver port (in addition to the token check).
+    # An NT device path (\Device\HarddiskVolumeN\...) pins exactly;
+    # a Win32 path (C:\...) is matched as a suffix after the drive.
+    [string]$DaemonImagePath = "",
+    # String SID (S-1-...) of the daemon service account, e.g. a
+    # virtual service account SID. Added to the port DACL and accepted
+    # by the driver's connect authentication.
+    [string]$DaemonServiceSid = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,15 +87,67 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 4. Install INF via DefaultInstall (no Invoke-Expression: fixed args only)
-Write-Host "[1/3] Installing INF: $infFile" -ForegroundColor Yellow
+Write-Host "[1/4] Installing INF: $infFile" -ForegroundColor Yellow
 & rundll32.exe setupapi,InstallHinfSection DefaultInstall 128 $infFile
 if ($LASTEXITCODE -ne 0) {
     Write-Error "INF installation failed (exit $LASTEXITCODE)."
     exit 1
 }
 
+# 4b. Write driver authentication/Strict configuration BEFORE loading,
+# so the driver never runs with unintended defaults. Any failure here
+# is fatal: a driver loaded without the configured identity pinning
+# would accept any SYSTEM/Administrator process as its daemon.
+Write-Host "[2/4] Writing driver configuration (StrictMode=$StrictMode)..." -ForegroundColor Yellow
+if ($DaemonServiceSid -and $DaemonServiceSid -notmatch '^S-1-\d+(-\d+)+$') {
+    Write-Error "DaemonServiceSid '$DaemonServiceSid' is not a valid string SID (expected S-1-...)."
+    exit 1
+}
+if ($DaemonImagePath -and $DaemonImagePath -notmatch '^\\Device\\') {
+    if (-not (Test-Path $DaemonImagePath)) {
+        Write-Error "DaemonImagePath '$DaemonImagePath' does not exist."
+        exit 1
+    }
+    $DaemonImagePath = (Resolve-Path $DaemonImagePath).Path
+}
+if (-not $DaemonImagePath) {
+    Write-Warning "No -DaemonImagePath given: any SYSTEM/Administrator process (or the configured service SID) will be able to connect as the daemon. Set -DaemonImagePath for production."
+}
+$paramsKey = "HKLM:\SYSTEM\CurrentControlSet\Services\KernLockFilter\Parameters"
+try {
+    if (-not (Test-Path $paramsKey)) {
+        New-Item -Path $paramsKey -Force | Out-Null
+    }
+    New-ItemProperty -Path $paramsKey -Name "StrictMode" -PropertyType DWord -Value ([int]$StrictMode) -Force | Out-Null
+    if ($DaemonImagePath) {
+        New-ItemProperty -Path $paramsKey -Name "DaemonImagePath" -PropertyType String -Value $DaemonImagePath -Force | Out-Null
+    } else {
+        Remove-ItemProperty -Path $paramsKey -Name "DaemonImagePath" -ErrorAction SilentlyContinue
+    }
+    if ($DaemonServiceSid) {
+        New-ItemProperty -Path $paramsKey -Name "DaemonServiceSid" -PropertyType String -Value $DaemonServiceSid -Force | Out-Null
+    } else {
+        Remove-ItemProperty -Path $paramsKey -Name "DaemonServiceSid" -ErrorAction SilentlyContinue
+    }
+    # Read back and verify: a silently unwritten value would change
+    # the driver's authentication/boot behaviour.
+    $written = Get-ItemProperty -Path $paramsKey
+    if ([int]$written.StrictMode -ne [int]$StrictMode) {
+        throw "StrictMode readback mismatch (wrote $([int]$StrictMode), read $($written.StrictMode))"
+    }
+    if ($DaemonImagePath -and $written.DaemonImagePath -ne $DaemonImagePath) {
+        throw "DaemonImagePath readback mismatch"
+    }
+    if ($DaemonServiceSid -and $written.DaemonServiceSid -ne $DaemonServiceSid) {
+        throw "DaemonServiceSid readback mismatch"
+    }
+} catch {
+    Write-Error "Failed to write driver configuration under ${paramsKey}: $_"
+    exit 1
+}
+
 # 5. Start / Load Minifilter — a load failure is fatal, not a warning.
-Write-Host "[2/3] Loading Minifilter Driver (KernLockFilter)..." -ForegroundColor Yellow
+Write-Host "[3/4] Loading Minifilter Driver (KernLockFilter)..." -ForegroundColor Yellow
 $loadResult = fltmc load KernLockFilter 2>&1
 Write-Host $loadResult
 if ($LASTEXITCODE -ne 0) {
@@ -91,7 +156,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 6. Verify driver status — absence is fatal, not a warning.
-Write-Host "[3/3] Verifying Minifilter status..." -ForegroundColor Yellow
+Write-Host "[4/4] Verifying Minifilter status..." -ForegroundColor Yellow
 $filters = fltmc filters
 if ($filters -match "KernLockFilter") {
     Write-Host "SUCCESS: KernLockFilter is active and attached to filesystems." -ForegroundColor Green

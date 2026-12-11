@@ -2,16 +2,41 @@
  * KernLock Security - Windows Filesystem Minifilter Driver (FLTMGR)
  * Implementation: Pre-operation execution interception and user-mode verdict communication.
  *
+ * Authentication design (see README.md in this directory):
+ *   - The communication port DACL grants FLT_PORT_ALL_ACCESS only to
+ *     SYSTEM, the Administrators group, and the optional configured
+ *     daemon service SID (registry Parameters\DaemonServiceSid).
+ *     Everyone else is denied by the object manager at connect time.
+ *     (The previous FltBuildDefaultSecurityDescriptor also limited
+ *     access to SYSTEM/Administrators; the gap was that ANY such
+ *     process could claim the production slot, clear Strict mode and
+ *     answer Allow to every verdict, with no identity check.)
+ *   - ConnectNotify additionally validates the connecting process:
+ *     primary-token user SID is SYSTEM or the configured daemon
+ *     service SID, or the token carries the enabled Administrators
+ *     group; and if Parameters\DaemonImagePath is configured, the
+ *     process image path must match it. Rejection touches no state.
+ *   - Exactly one authenticated production client may be connected.
+ *     Probe connections are authenticated the same way but can never
+ *     change Strict mode, replace the production client, or send
+ *     policy updates (enforced by connection cookie in
+ *     PortMessageNotify/DisconnectNotify).
+ *   - Strict mode is persisted in Parameters\StrictMode, loaded in
+ *     DriverEntry before filtering starts (fail-closed from boot if
+ *     persisted), and updated only by the authenticated production
+ *     client. A failed persist when clearing Strict leaves Strict on.
+ *   - Message protocol v3: version/type/exact-size validation,
+ *     monotonic policy-update sequences (replay rejected), and
+ *     verdict replies must echo the driver-issued message id,
+ *     sequence and nonce. Invalid replies deny in every mode.
+ *
  * Compilation with Windows Driver Kit (WDK):
- *   1. Install Windows Driver Kit (WDK) 10/11 and Visual Studio Build Tools.
- *   2. Build driver using MSBuild:
- *      msbuild kernlock_filter.vcxproj /p:Configuration=Release /p:Platform=x64
- *   3. Driver Altitude:
- *      Altitude 325000 belongs to the Microsoft Filter Manager load order band
- *      "FSFilter Anti-Virus" (320000 - 329999).
- *      For testing: bcdedit /set testsigning on, then sign with a test certificate.
- *      For production: request assigned altitude from Microsoft (fsfilt@microsoft.com)
- *      and sign via Microsoft Partner Center WHQL attestation.
+ *   msbuild kernlock_filter.vcxproj /p:Configuration=Release /p:Platform=x64
+ * Altitude 325000 is a development placeholder in the FSFilter
+ * Anti-Virus band (320000-329999); production requires a
+ * Microsoft-assigned altitude and WHQL attestation signing.
+ * Runtime behaviour is NOT verified in the development environment
+ * (no Windows host); see the disposable-VM runbook in README.md.
  */
 
 #include <fltKernel.h>
@@ -21,13 +46,33 @@
 
 #pragma prefast(disable:__WARNING_ENCODE_MEMBER_FUNCTION_POINTER, "Not valid for kernel mode drivers")
 
+#define KERNLOCK_POOL_TAG 0x4B6C4B4B /* 'KlkK' */
+#define KERNLOCK_MAX_IMAGE_PATH_CHARS 1024
+#define KERNLOCK_MAX_REGISTRY_PATH_CHARS 512
+
+/* Connection cookies: distinct non-NULL sentinels so a probe can
+ * never be mistaken for the production client (or for no cookie). */
+#define KERNLOCK_COOKIE_PROBE ((PVOID)(ULONG_PTR)1)
+#define KERNLOCK_COOKIE_PRODUCTION ((PVOID)(ULONG_PTR)2)
+
 PFLT_FILTER g_FilterHandle = NULL;
 PFLT_PORT g_ServerPort = NULL;
 PFLT_PORT g_ClientPort = NULL;
-static volatile LONG g_MessageCounter = 0;
+static volatile LONG64 g_MessageCounter = 0;
 static volatile LONG g_StrictMode = 0;
+static volatile LONG g_ProductionConnected = 0;
+static volatile LONG64 g_LastPolicySequence = 0;
 
-// Forward declarations
+/* Configuration loaded from the driver service Parameters key. */
+static WCHAR g_RegistryPathBuffer[KERNLOCK_MAX_REGISTRY_PATH_CHARS];
+static UNICODE_STRING g_RegistryPath = {0, 0, NULL};
+static WCHAR g_DaemonImagePathBuffer[KERNLOCK_MAX_IMAGE_PATH_CHARS];
+static UNICODE_STRING g_DaemonImagePath = {0, 0, NULL};
+static PSID g_DaemonServiceSid = NULL; /* allocated, or NULL */
+static PSID g_SystemSid = NULL;        /* allocated in DriverEntry */
+static PSID g_AdminsSid = NULL;        /* allocated in DriverEntry */
+
+/* Forward declarations */
 FLT_PREOP_CALLBACK_STATUS
 KernLockPreCreate (
     _Inout_ PFLT_CALLBACK_DATA Data,
@@ -62,20 +107,634 @@ CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
 };
 
 CONST FLT_REGISTRATION FilterRegistration = {
-    sizeof(FLT_REGISTRATION),         //  Size
-    FLT_REGISTRATION_VERSION,         //  Version
-    0,                                //  Flags
-    NULL,                             //  Context
-    Callbacks,                        //  Operation callbacks
-    KernLockFilterUnload,             //  FilterUnload
-    NULL,                             //  InstanceSetup
-    NULL,                             //  InstanceQueryTeardown
-    NULL,                             //  InstanceTeardownStart
-    NULL,                             //  InstanceTeardownComplete
-    NULL,                             //  GenerateFileName
-    NULL,                             //  NormalizeNameComponent
-    NULL                              //  NormalizeContextCleanup
+    sizeof(FLT_REGISTRATION),         /* Size */
+    FLT_REGISTRATION_VERSION,         /* Version */
+    0,                                /* Flags */
+    NULL,                             /* Context */
+    Callbacks,                        /* Operation callbacks */
+    KernLockFilterUnload,             /* FilterUnload */
+    NULL,                             /* InstanceSetup */
+    NULL,                             /* InstanceQueryTeardown */
+    NULL,                             /* InstanceTeardownStart */
+    NULL,                             /* InstanceTeardownComplete */
+    NULL,                             /* GenerateFileName */
+    NULL,                             /* NormalizeNameComponent */
+    NULL                              /* NormalizeContextCleanup */
 };
+
+/* ------------------------------------------------------------------ */
+/* SID helpers                                                         */
+/* ------------------------------------------------------------------ */
+
+static NTSTATUS
+KernLockBuildWellKnownSids (VOID)
+{
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    NTSTATUS status;
+
+    status = RtlAllocateAndInitializeSid(&ntAuthority,
+                                         1,
+                                         SECURITY_LOCAL_SYSTEM_RID,
+                                         0, 0, 0, 0, 0, 0, 0,
+                                         &g_SystemSid);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = RtlAllocateAndInitializeSid(&ntAuthority,
+                                         2,
+                                         SECURITY_BUILTIN_DOMAIN_RID,
+                                         DOMAIN_ALIAS_RID_ADMINS,
+                                         0, 0, 0, 0, 0, 0,
+                                         &g_AdminsSid);
+    if (!NT_SUCCESS(status)) {
+        ExFreePool(g_SystemSid);
+        g_SystemSid = NULL;
+        return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Parse a string SID ("S-1-5-18", "S-1-5-80-...", ...) into an
+ * allocated SID. Revision must be 1, 1..15 sub-authorities, every
+ * component decimal and in range. Anything else is rejected so a
+ * malformed registry value cannot silently widen authentication. */
+static NTSTATUS
+KernLockParseSidString (
+    _In_reads_(LengthChars) PCWSTR Text,
+    _In_ ULONG LengthChars,
+    _Outptr_ PSID *Sid
+    )
+{
+    ULONG subAuthorities[SID_MAX_SUB_AUTHORITIES];
+    ULONG subCount = 0;
+    ULONGLONG authority = 0;
+    ULONG i = 0;
+    ULONG component;
+    PSID sid;
+    ULONG sidLength;
+    SID_IDENTIFIER_AUTHORITY identifierAuthority;
+    NTSTATUS status;
+
+    *Sid = NULL;
+    /* Minimum form "S-1-5-0" is 7 characters. */
+    if (Text == NULL || LengthChars < 7 || LengthChars > 256) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!((Text[0] == L'S' || Text[0] == L's') && Text[1] == L'-')) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    i = 2;
+
+    /* Revision, then authority, then sub-authorities: each a decimal
+     * number separated by '-'. The first two are handled specially. */
+    for (component = 0; ; component++) {
+        ULONGLONG value = 0;
+        BOOLEAN anyDigit = FALSE;
+
+        while (i < LengthChars && Text[i] >= L'0' && Text[i] <= L'9') {
+            anyDigit = TRUE;
+            value = value * 10 + (ULONGLONG)(Text[i] - L'0');
+            if (value > 0xFFFFFFFFFFFFULL) { /* 48-bit authority max */
+                return STATUS_INVALID_PARAMETER;
+            }
+            i++;
+        }
+        if (!anyDigit) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (component == 0) {
+            if (value != 1) { /* SID revision */
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (component == 1) {
+            authority = value;
+        } else {
+            if (value > 0xFFFFFFFFULL || subCount >= SID_MAX_SUB_AUTHORITIES) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            subAuthorities[subCount] = (ULONG)value;
+            subCount++;
+        }
+        if (i >= LengthChars) {
+            break;
+        }
+        if (Text[i] != L'-') {
+            return STATUS_INVALID_PARAMETER;
+        }
+        i++;
+        if (i >= LengthChars) {
+            return STATUS_INVALID_PARAMETER; /* trailing '-' */
+        }
+    }
+    if (subCount == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(&identifierAuthority, sizeof(identifierAuthority));
+    identifierAuthority.Value[0] = (UCHAR)(authority >> 40);
+    identifierAuthority.Value[1] = (UCHAR)(authority >> 32);
+    identifierAuthority.Value[2] = (UCHAR)(authority >> 24);
+    identifierAuthority.Value[3] = (UCHAR)(authority >> 16);
+    identifierAuthority.Value[4] = (UCHAR)(authority >> 8);
+    identifierAuthority.Value[5] = (UCHAR)(authority);
+
+    sidLength = RtlLengthRequiredSid(subCount);
+    sid = ExAllocatePool2(POOL_FLAG_NON_PAGED, sidLength, KERNLOCK_POOL_TAG);
+    if (sid == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = RtlInitializeSid(sid, &identifierAuthority, (UCHAR)subCount);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(sid, KERNLOCK_POOL_TAG);
+        return status;
+    }
+    for (i = 0; i < subCount; i++) {
+        *RtlSubAuthoritySid(sid, i) = subAuthorities[i];
+    }
+    if (!RtlValidSid(sid)) {
+        ExFreePoolWithTag(sid, KERNLOCK_POOL_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Sid = sid;
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Registry configuration                                              */
+/* ------------------------------------------------------------------ */
+
+/* Build "<RegistryPath>\Parameters" into the caller's buffer. */
+static NTSTATUS
+KernLockParametersKeyPath (
+    _Out_ PUNICODE_STRING Path,
+    _Out_writes_(BufferChars) PWCHAR Buffer,
+    _In_ ULONG BufferChars
+    )
+{
+    NTSTATUS status;
+
+    Path->Buffer = Buffer;
+    Path->Length = 0;
+    Path->MaximumLength = (USHORT)(BufferChars * sizeof(WCHAR));
+    status = RtlAppendUnicodeStringToString(Path, &g_RegistryPath);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    return RtlAppendUnicodeToString(Path, KERNLOCK_PARAMETERS_SUBKEY);
+}
+
+/* Read one Parameters value into a pool buffer (caller frees).
+ * Returns STATUS_OBJECT_NAME_NOT_FOUND if the key/value is absent. */
+static NTSTATUS
+KernLockReadConfigValue (
+    _In_ PCWSTR ValueName,
+    _Out_ PULONG ValueType,
+    _Outptr_ PVOID *ValueData,
+    _Out_ PULONG ValueLength
+    )
+{
+    WCHAR keyPathBuffer[KERNLOCK_MAX_REGISTRY_PATH_CHARS];
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE keyHandle = NULL;
+    PKEY_VALUE_PARTIAL_INFORMATION info = NULL;
+    ULONG infoLength = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 4096;
+    ULONG resultLength = 0;
+    NTSTATUS status;
+
+    *ValueData = NULL;
+    *ValueLength = 0;
+    *ValueType = 0;
+
+    status = KernLockParametersKeyPath(&keyPath, keyPathBuffer,
+                                       KERNLOCK_MAX_REGISTRY_PATH_CHARS);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwOpenKey(&keyHandle, KEY_READ, &oa);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    info = ExAllocatePool2(POOL_FLAG_NON_PAGED, infoLength, KERNLOCK_POOL_TAG);
+    if (info == NULL) {
+        ZwClose(keyHandle);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlInitUnicodeString(&valueName, ValueName);
+    status = ZwQueryValueKey(keyHandle, &valueName, KeyValuePartialInformation,
+                             info, infoLength, &resultLength);
+    ZwClose(keyHandle);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(info, KERNLOCK_POOL_TAG);
+        return status;
+    }
+    if (info->DataLength > 4096) {
+        ExFreePoolWithTag(info, KERNLOCK_POOL_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+    *ValueType = info->Type;
+    *ValueLength = info->DataLength;
+    /* Hand the caller the whole allocation; data starts at info->Data.
+     * Adjust the pointer so the caller can free the base: store the
+     * base in the first bytes is fragile, so copy instead. */
+    {
+        PVOID copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                     info->DataLength != 0 ? info->DataLength : 1,
+                                     KERNLOCK_POOL_TAG);
+        if (copy == NULL) {
+            ExFreePoolWithTag(info, KERNLOCK_POOL_TAG);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(copy, info->Data, info->DataLength);
+        *ValueData = copy;
+    }
+    ExFreePoolWithTag(info, KERNLOCK_POOL_TAG);
+    return STATUS_SUCCESS;
+}
+
+/* Load Parameters config. Called in DriverEntry before filtering
+ * starts, so persisted Strict mode is already in force at boot.
+ * Absent key/values are defaults (Strict off, no image/SID pinning).
+ * A malformed StrictMode fails closed (Strict on). A malformed
+ * DaemonImagePath/DaemonServiceSid fails DriverEntry: silently
+ * ignoring them would widen authentication beyond what the
+ * administrator configured. */
+static NTSTATUS
+KernLockLoadConfig (
+    _In_ PUNICODE_STRING RegistryPath
+    )
+{
+    PVOID data = NULL;
+    ULONG dataLength = 0;
+    ULONG valueType = 0;
+    NTSTATUS status;
+
+    if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+        RegistryPath->Length == 0 ||
+        RegistryPath->Length >= sizeof(g_RegistryPathBuffer)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(g_RegistryPathBuffer, RegistryPath->Buffer, RegistryPath->Length);
+    g_RegistryPath.Buffer = g_RegistryPathBuffer;
+    g_RegistryPath.Length = RegistryPath->Length;
+    g_RegistryPath.MaximumLength = sizeof(g_RegistryPathBuffer);
+
+    /* StrictMode */
+    status = KernLockReadConfigValue(KERNLOCK_REG_STRICT_MODE, &valueType,
+                                     &data, &dataLength);
+    if (NT_SUCCESS(status)) {
+        if (valueType == REG_DWORD && dataLength == sizeof(ULONG)) {
+            ULONG value;
+            RtlCopyMemory(&value, data, sizeof(value));
+            if (value == 0 || value == 1) {
+                g_StrictMode = (LONG)value;
+            } else {
+                DbgPrint("KernLock: invalid StrictMode %lu, failing closed\n", value);
+                g_StrictMode = 1;
+            }
+        } else {
+            DbgPrint("KernLock: malformed StrictMode value, failing closed\n");
+            g_StrictMode = 1;
+        }
+        ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+        data = NULL;
+    } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        DbgPrint("KernLock: cannot read StrictMode (0x%08lx), failing closed\n", status);
+        g_StrictMode = 1;
+    }
+
+    /* DaemonImagePath (optional REG_SZ) */
+    status = KernLockReadConfigValue(KERNLOCK_REG_DAEMON_IMAGE, &valueType,
+                                     &data, &dataLength);
+    if (NT_SUCCESS(status)) {
+        ULONG chars;
+        if (valueType != REG_SZ || (dataLength % sizeof(WCHAR)) != 0) {
+            ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        chars = dataLength / sizeof(WCHAR);
+        while (chars > 0 && ((PWCHAR)data)[chars - 1] == L'\0') {
+            chars--;
+        }
+        if (chars >= KERNLOCK_MAX_IMAGE_PATH_CHARS) {
+            ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (chars > 0) {
+            RtlCopyMemory(g_DaemonImagePathBuffer, data, chars * sizeof(WCHAR));
+            g_DaemonImagePathBuffer[chars] = L'\0';
+            g_DaemonImagePath.Buffer = g_DaemonImagePathBuffer;
+            g_DaemonImagePath.Length = (USHORT)(chars * sizeof(WCHAR));
+            g_DaemonImagePath.MaximumLength = sizeof(g_DaemonImagePathBuffer);
+        }
+        ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+        data = NULL;
+    } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        return status;
+    }
+
+    /* DaemonServiceSid (optional REG_SZ string SID) */
+    status = KernLockReadConfigValue(KERNLOCK_REG_DAEMON_SID, &valueType,
+                                     &data, &dataLength);
+    if (NT_SUCCESS(status)) {
+        ULONG chars;
+        if (valueType != REG_SZ || (dataLength % sizeof(WCHAR)) != 0) {
+            ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        chars = dataLength / sizeof(WCHAR);
+        while (chars > 0 && ((PWCHAR)data)[chars - 1] == L'\0') {
+            chars--;
+        }
+        if (chars > 0) {
+            status = KernLockParseSidString((PWCHAR)data, chars, &g_DaemonServiceSid);
+            if (!NT_SUCCESS(status)) {
+                DbgPrint("KernLock: invalid DaemonServiceSid, refusing to load\n");
+                ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+                return status;
+            }
+        }
+        ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
+        data = NULL;
+    } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        return status;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/* Persist StrictMode under Parameters (creating the key if needed).
+ * PASSIVE_LEVEL only (DriverEntry / port callbacks). */
+static NTSTATUS
+KernLockPersistStrictMode (
+    _In_ LONG StrictMode
+    )
+{
+    WCHAR keyPathBuffer[KERNLOCK_MAX_REGISTRY_PATH_CHARS];
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE keyHandle = NULL;
+    ULONG value = (StrictMode != 0) ? 1 : 0;
+    NTSTATUS status;
+
+    status = KernLockParametersKeyPath(&keyPath, keyPathBuffer,
+                                       KERNLOCK_MAX_REGISTRY_PATH_CHARS);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwCreateKey(&keyHandle, KEY_WRITE, &oa, 0, NULL,
+                         REG_OPTION_NON_VOLATILE, NULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlInitUnicodeString(&valueName, KERNLOCK_REG_STRICT_MODE);
+    status = ZwSetValueKey(keyHandle, &valueName, 0, REG_DWORD,
+                           &value, sizeof(value));
+    ZwClose(keyHandle);
+    return status;
+}
+
+/* Apply a Strict-mode change from the authenticated production
+ * client, persisting it first. If persisting fails while enabling
+ * Strict, Strict is still enabled in memory and the error is
+ * reported. If persisting fails while clearing Strict, Strict stays
+ * on (in memory and across reboot) and the error is reported: a
+ * clear that cannot be persisted must not take effect. */
+static NTSTATUS
+KernLockApplyStrictMode (
+    _In_ LONG StrictMode
+    )
+{
+    NTSTATUS status = KernLockPersistStrictMode(StrictMode);
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&g_StrictMode, StrictMode != 0 ? 1 : 0);
+        return STATUS_SUCCESS;
+    }
+    DbgPrint("KernLock: failed to persist StrictMode=%ld (0x%08lx)\n",
+             StrictMode, status);
+    if (StrictMode != 0) {
+        InterlockedExchange(&g_StrictMode, 1);
+    }
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Port security descriptor                                            */
+/* ------------------------------------------------------------------ */
+
+/* Build a DACL granting FLT_PORT_ALL_ACCESS only to SYSTEM,
+ * Administrators, and the configured daemon service SID (if any).
+ * No other principal is granted anything (default deny). Caller
+ * frees *SecurityDescriptor and *Acl after FltCreateCommunicationPort
+ * (the object manager captures its own copy). Failure is fatal to
+ * DriverEntry: there is no fallback to a wider descriptor. */
+static NTSTATUS
+KernLockBuildPortSecurityDescriptor (
+    _Outptr_ PSECURITY_DESCRIPTOR *SecurityDescriptor,
+    _Outptr_ PACL *Acl
+    )
+{
+    ULONG aclLength;
+    PACL acl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    NTSTATUS status;
+
+    *SecurityDescriptor = NULL;
+    *Acl = NULL;
+
+    aclLength = sizeof(ACL) +
+        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(g_SystemSid)) +
+        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(g_AdminsSid));
+    if (g_DaemonServiceSid != NULL) {
+        aclLength += sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) +
+                     RtlLengthSid(g_DaemonServiceSid);
+    }
+    aclLength = (aclLength + 3) & ~3UL;
+
+    acl = ExAllocatePool2(POOL_FLAG_NON_PAGED, aclLength, KERNLOCK_POOL_TAG);
+    if (acl == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = RtlCreateAcl(acl, aclLength, ACL_REVISION);
+    if (NT_SUCCESS(status)) {
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION,
+                                        FLT_PORT_ALL_ACCESS, g_SystemSid);
+    }
+    if (NT_SUCCESS(status)) {
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION,
+                                        FLT_PORT_ALL_ACCESS, g_AdminsSid);
+    }
+    if (NT_SUCCESS(status) && g_DaemonServiceSid != NULL) {
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION,
+                                        FLT_PORT_ALL_ACCESS, g_DaemonServiceSid);
+    }
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(acl, KERNLOCK_POOL_TAG);
+        return status;
+    }
+
+    sd = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SECURITY_DESCRIPTOR),
+                         KERNLOCK_POOL_TAG);
+    if (sd == NULL) {
+        ExFreePoolWithTag(acl, KERNLOCK_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = RtlCreateSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION);
+    if (NT_SUCCESS(status)) {
+        status = RtlSetOwnerSecurityDescriptor(sd, g_SystemSid, FALSE);
+    }
+    if (NT_SUCCESS(status)) {
+        status = RtlSetGroupSecurityDescriptor(sd, g_AdminsSid, FALSE);
+    }
+    if (NT_SUCCESS(status)) {
+        status = RtlSetDaclSecurityDescriptor(sd, TRUE, acl, FALSE);
+    }
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(sd, KERNLOCK_POOL_TAG);
+        ExFreePoolWithTag(acl, KERNLOCK_POOL_TAG);
+        return status;
+    }
+    *SecurityDescriptor = sd;
+    *Acl = acl;
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Connecting-process authentication                                   */
+/* ------------------------------------------------------------------ */
+
+/* Case-insensitive suffix test on counted wide strings. */
+static BOOLEAN
+KernLockUnicodeEndsWith (
+    _In_reads_(TextChars) PCWSTR Text,
+    _In_ ULONG TextChars,
+    _In_reads_(SuffixChars) PCWSTR Suffix,
+    _In_ ULONG SuffixChars
+    )
+{
+    ULONG i;
+    if (SuffixChars == 0 || TextChars < SuffixChars) {
+        return FALSE;
+    }
+    for (i = 0; i < SuffixChars; i++) {
+        WCHAR a = Text[TextChars - SuffixChars + i];
+        WCHAR b = Suffix[i];
+        if (RtlUpcaseUnicodeChar(a) != RtlUpcaseUnicodeChar(b)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Image-path pinning. SeLocateProcessImageName returns an NT device
+ * path (\Device\HarddiskVolume2\...). A configured NT path must match
+ * exactly (case-insensitive). A configured Win32 path (C:\...) is
+ * matched as the suffix after the drive letter, which does not pin
+ * the volume; configure the NT path for an exact pin (README). */
+static BOOLEAN
+KernLockImagePathMatches (
+    _In_ PUNICODE_STRING ImageName
+    )
+{
+    ULONG configuredChars = g_DaemonImagePath.Length / sizeof(WCHAR);
+    ULONG imageChars = ImageName->Length / sizeof(WCHAR);
+    PCWSTR configured = g_DaemonImagePath.Buffer;
+
+    if (configuredChars >= 2 && configured[1] == L':') {
+        /* Win32 drive path: suffix from the backslash after "C:". */
+        return KernLockUnicodeEndsWith(ImageName->Buffer, imageChars,
+                                       configured + 2, configuredChars - 2);
+    }
+    if (imageChars != configuredChars) {
+        return FALSE;
+    }
+    return KernLockUnicodeEndsWith(ImageName->Buffer, imageChars,
+                                   configured, configuredChars);
+}
+
+/* Validate the connecting process. PASSIVE_LEVEL (ConnectNotify).
+ * Identity is the process primary token (thread impersonation is
+ * ignored): user SID SYSTEM or the configured daemon service SID, or
+ * an enabled, non-deny-only Administrators group. If a daemon image
+ * path is configured it must also match. No PID-only check: PIDs are
+ * reused and prove nothing about identity. */
+static BOOLEAN
+KernLockAuthenticateConnectingProcess (VOID)
+{
+    PEPROCESS process = PsGetCurrentProcess();
+    PACCESS_TOKEN token;
+    PTOKEN_USER tokenUser = NULL;
+    PTOKEN_GROUPS tokenGroups = NULL;
+    BOOLEAN authorized = FALSE;
+    NTSTATUS status;
+    ULONG i;
+
+    token = PsReferencePrimaryToken(process);
+
+    status = SeQueryInformationToken(token, TokenUser, (PVOID *)&tokenUser);
+    if (NT_SUCCESS(status) && tokenUser != NULL) {
+        if (RtlEqualSid(tokenUser->User.Sid, g_SystemSid)) {
+            authorized = TRUE;
+        } else if (g_DaemonServiceSid != NULL &&
+                   RtlEqualSid(tokenUser->User.Sid, g_DaemonServiceSid)) {
+            authorized = TRUE;
+        }
+    }
+    if (tokenUser != NULL) {
+        ExFreePool(tokenUser);
+    }
+
+    if (!authorized) {
+        status = SeQueryInformationToken(token, TokenGroups, (PVOID *)&tokenGroups);
+        if (NT_SUCCESS(status) && tokenGroups != NULL) {
+            for (i = 0; i < tokenGroups->GroupCount; i++) {
+                ULONG attributes = tokenGroups->Groups[i].Attributes;
+                if ((attributes & SE_GROUP_ENABLED) != 0 &&
+                    (attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0 &&
+                    RtlEqualSid(tokenGroups->Groups[i].Sid, g_AdminsSid)) {
+                    authorized = TRUE;
+                    break;
+                }
+            }
+        }
+        if (tokenGroups != NULL) {
+            ExFreePool(tokenGroups);
+        }
+    }
+
+    PsDereferencePrimaryToken(token);
+
+    if (!authorized) {
+        return FALSE;
+    }
+
+    if (g_DaemonImagePath.Length != 0) {
+        PUNICODE_STRING imageName = NULL;
+        status = SeLocateProcessImageName(process, &imageName);
+        if (!NT_SUCCESS(status) || imageName == NULL) {
+            if (imageName != NULL) {
+                ExFreePool(imageName);
+            }
+            return FALSE;
+        }
+        authorized = KernLockImagePathMatches(imageName);
+        ExFreePool(imageName);
+    }
+    return authorized;
+}
+
+/* ------------------------------------------------------------------ */
+/* Communication port callbacks                                        */
+/* ------------------------------------------------------------------ */
 
 NTSTATUS
 KernLockPortConnectNotify (
@@ -86,45 +745,64 @@ KernLockPortConnectNotify (
     _Outptr_result_maybenull_ PVOID *ConnectionPortCookie
     )
 {
+    PKERNLOCK_PORT_CONTEXT ctx;
+
     UNREFERENCED_PARAMETER(ServerPortCookie);
 
-    /* Reject NULL/short/invalid contexts WITHOUT touching g_StrictMode.
-     * Previously every such case reset Strict mode to 0 (fail-open) and
-     * a health probe (StrictMode=0) reset a live Strict connection. */
-    if (ConnectionContext == NULL || SizeOfContext < sizeof(KERNLOCK_PORT_CONTEXT)) {
+    /* Reject NULL/short/oversized/invalid contexts WITHOUT touching
+     * g_StrictMode or the production client. Legacy v1 contexts are
+     * rejected: an old daemon must not claim the production slot. */
+    if (ConnectionContext == NULL ||
+        SizeOfContext != sizeof(KERNLOCK_PORT_CONTEXT)) {
         return STATUS_INVALID_PARAMETER;
     }
-    {
-        PKERNLOCK_PORT_CONTEXT ctx = (PKERNLOCK_PORT_CONTEXT)ConnectionContext;
-        if (ctx->Version == KERNLOCK_PORT_CONTEXT_VERSION) {
-            if (ctx->ConnectionKind == KERNLOCK_CONNECTION_PROBE) {
-                /* Probe: observe only. Do not replace g_ClientPort, do
-                 * not change g_StrictMode. Mark the connection so
-                 * DisconnectNotify can ignore it. */
-                if (ConnectionPortCookie != NULL) {
-                    *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PROBE;
-                }
-                return STATUS_SUCCESS;
-            }
-            if (ctx->ConnectionKind != KERNLOCK_CONNECTION_PRODUCTION) {
-                return STATUS_INVALID_PARAMETER;
-            }
-            g_StrictMode = (ctx->StrictMode != 0) ? 1 : 0;
-            if (ConnectionPortCookie != NULL) {
-                *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PRODUCTION;
-            }
-        } else if (ctx->Version == KERNLOCK_PORT_CONTEXT_VERSION_LEGACY) {
-            /* Legacy v1 production connection (no kind field). */
-            g_StrictMode = (ctx->StrictMode != 0) ? 1 : 0;
-            if (ConnectionPortCookie != NULL) {
-                *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PRODUCTION;
-            }
-        } else {
-            return STATUS_INVALID_PARAMETER;
-        }
+    ctx = (PKERNLOCK_PORT_CONTEXT)ConnectionContext;
+    if (ctx->Version != KERNLOCK_PORT_CONTEXT_VERSION ||
+        ctx->StrictMode > 1 ||
+        ctx->Reserved != 0 ||
+        (ctx->ConnectionKind != KERNLOCK_CONNECTION_PRODUCTION &&
+         ctx->ConnectionKind != KERNLOCK_CONNECTION_PROBE)) {
+        return STATUS_INVALID_PARAMETER;
     }
 
+    /* Authenticate the connecting process before honouring either
+     * kind. Failure changes no driver state. */
+    if (!KernLockAuthenticateConnectingProcess()) {
+        DbgPrint("KernLock: rejected unauthenticated port connection from PID %lu\n",
+                 (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+        return STATUS_ACCESS_DENIED;
+    }
+
+    if (ctx->ConnectionKind == KERNLOCK_CONNECTION_PROBE) {
+        /* Probe: observe only. Do not replace g_ClientPort, do not
+         * change g_StrictMode, and (via the cookie) never accept
+         * policy updates from it. */
+        if (ConnectionPortCookie != NULL) {
+            *ConnectionPortCookie = KERNLOCK_COOKIE_PROBE;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    /* Production: exactly one. A second production connection (for
+     * example another administrator process racing the daemon, or a
+     * reconnect before the old disconnect is processed; the daemon
+     * retries) is rejected without disturbing the live client. */
+    if (InterlockedCompareExchange(&g_ProductionConnected, 1, 0) != 0) {
+        return STATUS_ACCESS_DENIED;
+    }
     g_ClientPort = ClientPort;
+    InterlockedExchange64(&g_LastPolicySequence, 0);
+    if (ConnectionPortCookie != NULL) {
+        *ConnectionPortCookie = KERNLOCK_COOKIE_PRODUCTION;
+    }
+
+    /* The daemon's mode is authoritative once authenticated; persist
+     * it so the next boot starts in the same mode. A persist failure
+     * is logged and leaves Strict on if it was on (see
+     * KernLockApplyStrictMode); the connection itself is accepted
+     * because the daemon is present and can retry via policy update,
+     * which reports the error to user mode. */
+    (VOID)KernLockApplyStrictMode(ctx->StrictMode != 0 ? 1 : 0);
     return STATUS_SUCCESS;
 }
 
@@ -138,21 +816,51 @@ KernLockPortMessageNotify (
     _Out_ PULONG ReturnOutputBufferLength
     )
 {
-    UNREFERENCED_PARAMETER(PortCookie);
+    PKERNLOCK_POLICY_UPDATE_MSG msg;
+    LONG64 lastSequence;
+
     UNREFERENCED_PARAMETER(OutputBuffer);
     UNREFERENCED_PARAMETER(OutputBufferSize);
     if (ReturnOutputBufferLength != NULL) {
         *ReturnOutputBufferLength = 0;
     }
 
-    if (InputBuffer != NULL && InputBufferSize >= sizeof(KERNLOCK_POLICY_UPDATE_MSG)) {
-        PKERNLOCK_POLICY_UPDATE_MSG msg = (PKERNLOCK_POLICY_UPDATE_MSG)InputBuffer;
-        if (msg->MessageType == 1) {
-            g_StrictMode = (msg->StrictMode != 0) ? 1 : 0;
-            return STATUS_SUCCESS;
+    /* Only the authenticated production connection may change policy.
+     * Probe connections (and anything without the production cookie)
+     * are rejected here even though they passed authentication. */
+    if (PortCookie != KERNLOCK_COOKIE_PRODUCTION) {
+        return STATUS_ACCESS_DENIED;
+    }
+    if (InputBuffer == NULL ||
+        InputBufferSize != sizeof(KERNLOCK_POLICY_UPDATE_MSG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    msg = (PKERNLOCK_POLICY_UPDATE_MSG)InputBuffer;
+    if (msg->Version != KERNLOCK_MESSAGE_PROTOCOL_VERSION ||
+        msg->MessageType != KERNLOCK_MSG_POLICY_UPDATE ||
+        msg->StrictMode > 1 ||
+        msg->Reserved != 0 ||
+        msg->Sequence == 0 ||
+        msg->Sequence > (unsigned __int64)MAXLONGLONG) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Freshness: sequence must strictly increase within this
+     * connection, so a replayed update (e.g. an old "clear Strict")
+     * is rejected. Claim it atomically. */
+    for (;;) {
+        lastSequence = g_LastPolicySequence;
+        if ((LONG64)msg->Sequence <= lastSequence) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (InterlockedCompareExchange64(&g_LastPolicySequence,
+                                         (LONG64)msg->Sequence,
+                                         lastSequence) == lastSequence) {
+            break;
         }
     }
-    return STATUS_INVALID_PARAMETER;
+
+    return KernLockApplyStrictMode(msg->StrictMode != 0 ? 1 : 0);
 }
 
 VOID
@@ -161,27 +869,72 @@ KernLockPortDisconnectNotify (
     )
 {
     /* Probe connections never owned g_ClientPort; ignoring their
-     * disconnect prevents a probe from clearing the production client
-     * (previously the probe overwrote g_ClientPort, then its disconnect
-     * closed it, leaving the driver believing no client was connected
-     * while the production daemon was still waiting for messages). */
-    if (ConnectionCookie == (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PROBE) {
+     * disconnect prevents a probe from clearing the production
+     * client. */
+    if (ConnectionCookie != KERNLOCK_COOKIE_PRODUCTION) {
         return;
     }
     if (g_ClientPort != NULL) {
         FltCloseClientPort(g_FilterHandle, &g_ClientPort);
         g_ClientPort = NULL;
     }
+    InterlockedExchange64(&g_LastPolicySequence, 0);
+    InterlockedExchange(&g_ProductionConnected, 0);
     /* g_StrictMode is intentionally left unchanged on disconnect so a
-     * disconnected Strict-mode driver still fails closed (see the
-     * g_ClientPort == NULL checks in the pre-operation callbacks). */
+     * disconnected Strict-mode driver still fails closed, and the
+     * persisted value keeps the next boot fail-closed too. */
 }
 
-FLT_PREOP_CALLBACK_STATUS
-KernLockPreCreate (
+/* ------------------------------------------------------------------ */
+/* Pre-operation execution interception                                */
+/* ------------------------------------------------------------------ */
+
+/* Validate a verdict reply against the request that was sent.
+ * Returns TRUE only for a well-formed Allow/Audit; Block and every
+ * invalid/stale/mismatched reply return FALSE (deny). Invalid
+ * replies deny in Protection mode too: they indicate tampering or a
+ * broken client, not a benign scanner error. */
+static BOOLEAN
+KernLockVerdictAllows (
+    _In_ PEXECUTION_REQUEST_MSG Request,
+    _In_ PEXECUTION_RESPONSE_MSG Response,
+    _In_ ULONG ReplyLength
+    )
+{
+    if (ReplyLength != sizeof(EXECUTION_RESPONSE_MSG) ||
+        Response->Version != KERNLOCK_MESSAGE_PROTOCOL_VERSION ||
+        Response->MessageId != Request->Header.MessageId ||
+        Response->Sequence != Request->Header.Sequence ||
+        Response->Nonce != Request->Header.Nonce ||
+        Response->Reserved != 0) {
+        DbgPrint("KernLock: invalid/stale verdict reply, denying\n");
+        return FALSE;
+    }
+    if (Response->Verdict == VerdictBlock) {
+        return FALSE;
+    }
+    if (Response->Verdict == VerdictAllow || Response->Verdict == VerdictAudit) {
+        if (Response->NtStatus != (unsigned long)STATUS_SUCCESS) {
+            DbgPrint("KernLock: Allow verdict with inconsistent NtStatus, denying\n");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    DbgPrint("KernLock: unknown verdict %lu, denying\n",
+             (ULONG)Response->Verdict);
+    return FALSE;
+}
+
+/* Ask the daemon for a verdict. Returns TRUE to block the operation.
+ * Fail-closed in Strict mode on: no client, name/identity failure,
+ * timeout, communication error. Invalid replies block in all modes.
+ * In Protection mode a timeout/communication error fails open to
+ * keep the system usable; that residual is documented. */
+static BOOLEAN
+KernLockShouldBlockExecution (
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
-    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
+    _In_ ULONG DesiredAccess
     )
 {
     NTSTATUS status;
@@ -190,86 +943,141 @@ KernLockPreCreate (
     EXECUTION_RESPONSE_MSG responseMsg;
     ULONG replyLength = sizeof(EXECUTION_RESPONSE_MSG);
     LARGE_INTEGER timeout;
+    LARGE_INTEGER now;
+    LONG64 sequence;
 
-    UNREFERENCED_PARAMETER(FltObjects);
-    UNREFERENCED_PARAMETER(CompletionContext);
-
-    // Only intercept user-mode execution requests
-    if (Data->RequestorMode != UserMode) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    // Check if execution access was requested (FILE_EXECUTE or GENERIC_EXECUTE)
-    ACCESS_MASK desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
-    if (!(desiredAccess & (FILE_EXECUTE | GENERIC_EXECUTE))) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    // If no client (daemon) is connected to our communication port:
-    // In Strict mode, fail-closed (STATUS_ACCESS_DENIED) to prevent unmonitored execution.
-    // In Protection/Audit mode, allow (fail-open) to maintain system responsiveness.
     if (g_ClientPort == NULL) {
-        if (g_StrictMode) {
-            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-            Data->IoStatus.Information = 0;
-            return FLT_PREOP_COMPLETE;
-        }
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        return g_StrictMode != 0;
     }
 
     status = FltGetFileNameInformation(Data,
-                                       FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+                                       FLT_FILE_NAME_NORMALIZED |
+                                           FLT_FILE_NAME_QUERY_DEFAULT,
                                        &nameInfo);
     if (!NT_SUCCESS(status)) {
-        if (g_StrictMode) {
-            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-            Data->IoStatus.Information = 0;
-            return FLT_PREOP_COMPLETE;
-        }
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        return g_StrictMode != 0;
     }
-
     FltParseFileNameInformation(nameInfo);
 
-    // Populate request message
-    RtlZeroMemory(&requestMsg, sizeof(EXECUTION_REQUEST_MSG));
-    requestMsg.Header.MessageId = (unsigned __int64)InterlockedIncrement(&g_MessageCounter);
+    /* A name that does not fit cannot be scanned by path; never send
+     * a truncated/empty path and let the daemon guess. */
+    if (nameInfo->Name.Length == 0 ||
+        nameInfo->Name.Length >= sizeof(requestMsg.FilePath)) {
+        FltReleaseFileNameInformation(nameInfo);
+        return g_StrictMode != 0;
+    }
+
+    RtlZeroMemory(&requestMsg, sizeof(requestMsg));
+    sequence = InterlockedIncrement64(&g_MessageCounter);
+    KeQuerySystemTime(&now);
+    requestMsg.Header.MessageId = (unsigned __int64)sequence;
+    requestMsg.Header.Sequence = (unsigned __int64)sequence;
     requestMsg.Header.ProcessId = (unsigned long)(ULONG_PTR)PsGetCurrentProcessId();
     requestMsg.Header.ThreadId = (unsigned long)(ULONG_PTR)PsGetCurrentThreadId();
-    requestMsg.DesiredAccess = desiredAccess;
+    requestMsg.Header.Timestamp = (unsigned __int64)now.QuadPart;
+    requestMsg.Header.Version = KERNLOCK_MESSAGE_PROTOCOL_VERSION;
+    requestMsg.Header.MessageType = KERNLOCK_MSG_EXECUTION_REQUEST;
+    /* Freshness binding (not a secret): unique per request because
+     * the sequence is monotonic; mixed with the performance counter
+     * so it is not predictable from the sequence alone. */
+    requestMsg.Header.Nonce =
+        (unsigned __int64)KeQueryPerformanceCounter(NULL).QuadPart ^
+        ((unsigned __int64)sequence * 0x9E3779B97F4A7C15ULL) ^
+        (unsigned __int64)now.QuadPart;
+    if (requestMsg.Header.Nonce == 0) {
+        requestMsg.Header.Nonce = (unsigned __int64)sequence;
+    }
+    requestMsg.DesiredAccess = DesiredAccess;
+    /* ParentProcessId stays 0: not reliably available in pre-op
+     * without querying the process, and no verdict depends on it. */
 
-    // Secure File ID & Volume identity extraction to eliminate user-mode TOCTOU races
+    /* File identity, best effort. In IRP_MJ_CREATE pre-op the file
+     * object may not be fully opened yet, so queries can fail and
+     * leave zeros; the daemon denies zero identity in Strict mode
+     * and verifies what is present in Protection mode. In
+     * ACQUIRE_FOR_SECTION_SYNCHRONIZATION the file is open. */
     if (FltObjects->FileObject != NULL && FltObjects->Instance != NULL) {
         FILE_INTERNAL_INFORMATION internalInfo;
-        RtlZeroMemory(&internalInfo, sizeof(FILE_INTERNAL_INFORMATION));
+        /* Volume label is variable-length; provide slack so the
+         * query does not fail with STATUS_BUFFER_OVERFLOW. */
+        union {
+            FILE_FS_VOLUME_INFORMATION Info;
+            UCHAR Buffer[512];
+        } volInfo;
+        FILE_BASIC_INFORMATION basicInfo;
+        FILE_STANDARD_INFORMATION standardInfo;
+        FILE_ATTRIBUTE_TAG_INFORMATION tagInfo;
+
+        RtlZeroMemory(&internalInfo, sizeof(internalInfo));
         if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
                                                FltObjects->FileObject,
                                                &internalInfo,
-                                               sizeof(FILE_INTERNAL_INFORMATION),
+                                               sizeof(internalInfo),
                                                FileInternalInformation,
                                                NULL))) {
             requestMsg.FileId = (unsigned __int64)internalInfo.IndexNumber.QuadPart;
         }
 
-        FILE_FS_VOLUME_INFORMATION volInfo;
-        RtlZeroMemory(&volInfo, sizeof(FILE_FS_VOLUME_INFORMATION));
+        RtlZeroMemory(&volInfo, sizeof(volInfo));
         if (NT_SUCCESS(FltQueryVolumeInformationFile(FltObjects->Instance,
                                                      FltObjects->FileObject,
-                                                     &volInfo,
-                                                     sizeof(FILE_FS_VOLUME_INFORMATION),
+                                                     &volInfo.Info,
+                                                     sizeof(volInfo),
                                                      FileFsVolumeInformation,
                                                      NULL))) {
-            requestMsg.VolumeSerialNumber = volInfo.VolumeSerialNumber;
+            requestMsg.VolumeSerialNumber = volInfo.Info.VolumeSerialNumber;
+        }
+
+        RtlZeroMemory(&basicInfo, sizeof(basicInfo));
+        if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
+                                               FltObjects->FileObject,
+                                               &basicInfo,
+                                               sizeof(basicInfo),
+                                               FileBasicInformation,
+                                               NULL))) {
+            requestMsg.FileAttributes = basicInfo.FileAttributes;
+            requestMsg.LastWriteTime =
+                (unsigned __int64)basicInfo.LastWriteTime.QuadPart;
+        }
+
+        RtlZeroMemory(&standardInfo, sizeof(standardInfo));
+        if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
+                                               FltObjects->FileObject,
+                                               &standardInfo,
+                                               sizeof(standardInfo),
+                                               FileStandardInformation,
+                                               NULL))) {
+            if (standardInfo.EndOfFile.QuadPart > 0) {
+                requestMsg.FileSize =
+                    (unsigned __int64)standardInfo.EndOfFile.QuadPart;
+            }
+        }
+
+        /* Reparse tag, when the target is a reparse point. The daemon
+         * refuses to vouch for reparse points instead of following
+         * the link to a target that may differ from the intercepted
+         * execution. */
+        RtlZeroMemory(&tagInfo, sizeof(tagInfo));
+        if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
+                                               FltObjects->FileObject,
+                                               &tagInfo,
+                                               sizeof(tagInfo),
+                                               FileAttributeTagInformation,
+                                               NULL))) {
+            requestMsg.FileAttributes |= tagInfo.FileAttributes;
+            requestMsg.ReparseTag = tagInfo.ReparseTag;
         }
     }
 
-    if (nameInfo->Name.Length < sizeof(requestMsg.FilePath)) {
-        RtlCopyMemory(requestMsg.FilePath, nameInfo->Name.Buffer, nameInfo->Name.Length);
-    }
+    RtlCopyMemory(requestMsg.FilePath, nameInfo->Name.Buffer,
+                  nameInfo->Name.Length);
     FltReleaseFileNameInformation(nameInfo);
 
-    // 500ms timeout for verdict evaluation
-    timeout.QuadPart = -5000000; // 500ms in 100ns units
+    /* 500ms timeout for verdict evaluation. The daemon scans and
+     * re-hashes within this budget; a timeout denies in Strict. */
+    timeout.QuadPart = -5000000; /* 500ms in 100ns units */
+    RtlZeroMemory(&responseMsg, sizeof(responseMsg));
+    replyLength = sizeof(EXECUTION_RESPONSE_MSG);
 
     status = FltSendMessage(g_FilterHandle,
                             &g_ClientPort,
@@ -279,46 +1087,49 @@ KernLockPreCreate (
                             &replyLength,
                             &timeout);
 
-    // CRITICAL: STATUS_TIMEOUT (0x00000102) is a success-class NTSTATUS (>= 0).
-    // Testing with NT_SUCCESS(status) would evaluate to TRUE on timeout, reading
-    // uninitialized responseMsg memory! We must explicitly check status == STATUS_SUCCESS.
+    /* CRITICAL: STATUS_TIMEOUT (0x00000102) is a success-class
+     * NTSTATUS (>= 0). Testing NT_SUCCESS(status) would be TRUE on
+     * timeout and read an unwritten reply. Check STATUS_SUCCESS
+     * exactly. */
     if (status == STATUS_SUCCESS) {
-        if (replyLength >= sizeof(EXECUTION_RESPONSE_MSG) &&
-            responseMsg.MessageId == requestMsg.Header.MessageId) {
-            if (responseMsg.Verdict == VerdictBlock) {
-                // Block execution attempt with ACCESS_DENIED
-                Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                Data->IoStatus.Information = 0;
-                return FLT_PREOP_COMPLETE;
-            } else if (responseMsg.Verdict == VerdictAllow || responseMsg.Verdict == VerdictAudit) {
-                return FLT_PREOP_SUCCESS_NO_CALLBACK;
-            } else {
-                // Unrecognized or invalid verdict: reject in Strict mode
-                if (g_StrictMode) {
-                    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                    Data->IoStatus.Information = 0;
-                    return FLT_PREOP_COMPLETE;
-                }
-            }
-        } else {
-            // Short reply or MessageId mismatch: reject in Strict mode
-            if (g_StrictMode) {
-                Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                Data->IoStatus.Information = 0;
-                return FLT_PREOP_COMPLETE;
-            }
-        }
-    } else if (status == STATUS_TIMEOUT || !NT_SUCCESS(status)) {
-        // In Strict mode: fail-closed on timeout, daemon error or packet failure.
-        // In Protection mode: fail-open to avoid system hang.
-        if (g_StrictMode) {
+        return !KernLockVerdictAllows(&requestMsg, &responseMsg, replyLength);
+    }
+    /* Timeout or communication error: fail closed in Strict mode,
+     * fail open in Protection/Audit mode. */
+    return g_StrictMode != 0;
+}
+
+FLT_PREOP_CALLBACK_STATUS
+KernLockPreCreate (
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
+    )
+{
+    ACCESS_MASK desiredAccess;
+
+    UNREFERENCED_PARAMETER(CompletionContext);
+
+    if (Data->RequestorMode != UserMode) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (Data->Iopb->Parameters.Create.SecurityContext == NULL) {
+        if (g_StrictMode != 0) {
             Data->IoStatus.Status = STATUS_ACCESS_DENIED;
             Data->IoStatus.Information = 0;
             return FLT_PREOP_COMPLETE;
         }
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-
-    // Default to allow on clean verdict or fail-open in Protection mode
+    desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+    if (!(desiredAccess & (FILE_EXECUTE | GENERIC_EXECUTE))) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (KernLockShouldBlockExecution(Data, FltObjects, desiredAccess)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
@@ -329,140 +1140,28 @@ KernLockPreAcquireForSectionSynchronization (
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext
     )
 {
-    NTSTATUS status;
-    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    EXECUTION_REQUEST_MSG requestMsg;
-    EXECUTION_RESPONSE_MSG responseMsg;
-    ULONG replyLength = sizeof(EXECUTION_RESPONSE_MSG);
-    LARGE_INTEGER timeout;
+    ULONG pageProtection;
 
-    UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(CompletionContext);
 
-    // Only intercept user-mode requests
     if (Data->RequestorMode != UserMode) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-
-    // Intercept section creation for executable mapping (SyncTypeCreateSection)
-    if (Data->Iopb->Parameters.AcquireForSectionSynchronization.SyncType != SyncTypeCreateSection) {
+    if (Data->Iopb->Parameters.AcquireForSectionSynchronization.SyncType !=
+        SyncTypeCreateSection) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-
-    // Verify if executable memory protection was requested
-    ULONG pageProtection = Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection;
-    if (!(pageProtection & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+    pageProtection =
+        Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection;
+    if (!(pageProtection & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-
-    // If no client (daemon) is connected to our communication port:
-    // In Strict mode, fail-closed (STATUS_ACCESS_DENIED) to prevent unmonitored executable mapping.
-    // In Protection/Audit mode, allow (fail-open) to maintain system responsiveness.
-    if (g_ClientPort == NULL) {
-        if (g_StrictMode) {
-            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-            Data->IoStatus.Information = 0;
-            return FLT_PREOP_COMPLETE;
-        }
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if (KernLockShouldBlockExecution(Data, FltObjects, pageProtection)) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
     }
-
-    status = FltGetFileNameInformation(Data,
-                                       FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
-                                       &nameInfo);
-    if (!NT_SUCCESS(status)) {
-        if (g_StrictMode) {
-            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-            Data->IoStatus.Information = 0;
-            return FLT_PREOP_COMPLETE;
-        }
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    FltParseFileNameInformation(nameInfo);
-
-    RtlZeroMemory(&requestMsg, sizeof(EXECUTION_REQUEST_MSG));
-    requestMsg.Header.MessageId = (unsigned __int64)InterlockedIncrement(&g_MessageCounter);
-    requestMsg.Header.ProcessId = (unsigned long)(ULONG_PTR)PsGetCurrentProcessId();
-    requestMsg.Header.ThreadId = (unsigned long)(ULONG_PTR)PsGetCurrentThreadId();
-    requestMsg.DesiredAccess = pageProtection;
-
-    // Secure File ID & Volume identity extraction for section synchronization
-    if (FltObjects->FileObject != NULL && FltObjects->Instance != NULL) {
-        FILE_INTERNAL_INFORMATION internalInfo;
-        RtlZeroMemory(&internalInfo, sizeof(FILE_INTERNAL_INFORMATION));
-        if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
-                                               FltObjects->FileObject,
-                                               &internalInfo,
-                                               sizeof(FILE_INTERNAL_INFORMATION),
-                                               FileInternalInformation,
-                                               NULL))) {
-            requestMsg.FileId = (unsigned __int64)internalInfo.IndexNumber.QuadPart;
-        }
-
-        FILE_FS_VOLUME_INFORMATION volInfo;
-        RtlZeroMemory(&volInfo, sizeof(FILE_FS_VOLUME_INFORMATION));
-        if (NT_SUCCESS(FltQueryVolumeInformationFile(FltObjects->Instance,
-                                                     FltObjects->FileObject,
-                                                     &volInfo,
-                                                     sizeof(FILE_FS_VOLUME_INFORMATION),
-                                                     FileFsVolumeInformation,
-                                                     NULL))) {
-            requestMsg.VolumeSerialNumber = volInfo.VolumeSerialNumber;
-        }
-    }
-
-    if (nameInfo->Name.Length < sizeof(requestMsg.FilePath)) {
-        RtlCopyMemory(requestMsg.FilePath, nameInfo->Name.Buffer, nameInfo->Name.Length);
-    }
-    FltReleaseFileNameInformation(nameInfo);
-
-    // 500ms timeout for verdict evaluation
-    timeout.QuadPart = -5000000; // 500ms in 100ns units
-
-    status = FltSendMessage(g_FilterHandle,
-                            &g_ClientPort,
-                            &requestMsg,
-                            sizeof(EXECUTION_REQUEST_MSG),
-                            &responseMsg,
-                            &replyLength,
-                            &timeout);
-
-    if (status == STATUS_SUCCESS) {
-        if (replyLength >= sizeof(EXECUTION_RESPONSE_MSG) &&
-            responseMsg.MessageId == requestMsg.Header.MessageId) {
-            if (responseMsg.Verdict == VerdictBlock) {
-                // Block executable section creation with ACCESS_DENIED
-                Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                Data->IoStatus.Information = 0;
-                return FLT_PREOP_COMPLETE;
-            } else if (responseMsg.Verdict == VerdictAllow || responseMsg.Verdict == VerdictAudit) {
-                return FLT_PREOP_SUCCESS_NO_CALLBACK;
-            } else {
-                // Unrecognized or invalid verdict: reject in Strict mode
-                if (g_StrictMode) {
-                    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                    Data->IoStatus.Information = 0;
-                    return FLT_PREOP_COMPLETE;
-                }
-            }
-        } else {
-            // Short reply or MessageId mismatch: reject in Strict mode
-            if (g_StrictMode) {
-                Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-                Data->IoStatus.Information = 0;
-                return FLT_PREOP_COMPLETE;
-            }
-        }
-    } else if (status == STATUS_TIMEOUT || !NT_SUCCESS(status)) {
-        // In Strict mode: fail-closed on timeout, daemon error or packet failure.
-        if (g_StrictMode) {
-            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
-            Data->IoStatus.Information = 0;
-            return FLT_PREOP_COMPLETE;
-        }
-    }
-
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
@@ -477,12 +1176,24 @@ KernLockFilterUnload (
         FltCloseCommunicationPort(g_ServerPort);
         g_ServerPort = NULL;
     }
-
     if (g_FilterHandle != NULL) {
         FltUnregisterFilter(g_FilterHandle);
         g_FilterHandle = NULL;
     }
-
+    if (g_DaemonServiceSid != NULL) {
+        ExFreePoolWithTag(g_DaemonServiceSid, KERNLOCK_POOL_TAG);
+        g_DaemonServiceSid = NULL;
+    }
+    if (g_SystemSid != NULL) {
+        ExFreePool(g_SystemSid);
+        g_SystemSid = NULL;
+    }
+    if (g_AdminsSid != NULL) {
+        ExFreePool(g_AdminsSid);
+        g_AdminsSid = NULL;
+    }
+    /* Persisted StrictMode is deliberately retained across unload so
+     * a reload/reboot starts in the same mode. */
     return STATUS_SUCCESS;
 }
 
@@ -496,27 +1207,55 @@ DriverEntry (
     OBJECT_ATTRIBUTES oa;
     UNICODE_STRING portName;
     PSECURITY_DESCRIPTOR sd = NULL;
+    PACL acl = NULL;
 
-    UNREFERENCED_PARAMETER(RegistryPath);
+    /* Load persisted configuration first: if Strict was persisted,
+     * the driver is fail-closed from the moment filtering starts,
+     * before any daemon connects. Malformed identity configuration
+     * fails the load rather than widening authentication. */
+    status = KernLockBuildWellKnownSids();
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = KernLockLoadConfig(RegistryPath);
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("KernLock: configuration load failed (0x%08lx), not loading\n",
+                 status);
+        ExFreePool(g_SystemSid);
+        g_SystemSid = NULL;
+        ExFreePool(g_AdminsSid);
+        g_AdminsSid = NULL;
+        if (g_DaemonServiceSid != NULL) {
+            ExFreePoolWithTag(g_DaemonServiceSid, KERNLOCK_POOL_TAG);
+            g_DaemonServiceSid = NULL;
+        }
+        return status;
+    }
 
     status = FltRegisterFilter(DriverObject, &FilterRegistration, &g_FilterHandle);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    RtlInitUnicodeString(&portName, KERNLOCK_FILTER_PORT_NAME);
-    status = FltBuildDefaultSecurityDescriptor(&sd, FLT_PORT_ALL_ACCESS);
+    /* Explicit DACL: SYSTEM + Administrators + configured daemon
+     * service SID only, default deny for everyone else. */
+    status = KernLockBuildPortSecurityDescriptor(&sd, &acl);
     if (!NT_SUCCESS(status)) {
         FltUnregisterFilter(g_FilterHandle);
+        g_FilterHandle = NULL;
         return status;
     }
 
+    RtlInitUnicodeString(&portName, KERNLOCK_FILTER_PORT_NAME);
     InitializeObjectAttributes(&oa,
                                &portName,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL,
                                sd);
 
+    /* MaxConnections > 1 so an authenticated probe can connect while
+     * the single production client is connected; the driver itself
+     * enforces exactly one production client. */
     status = FltCreateCommunicationPort(g_FilterHandle,
                                         &g_ServerPort,
                                         &oa,
@@ -524,20 +1263,24 @@ DriverEntry (
                                         KernLockPortConnectNotify,
                                         KernLockPortDisconnectNotify,
                                         KernLockPortMessageNotify,
-                                        1);
+                                        4);
 
-    FltFreeSecurityDescriptor(sd);
+    /* The object manager captured its own copy of the descriptor. */
+    ExFreePoolWithTag(sd, KERNLOCK_POOL_TAG);
+    ExFreePoolWithTag(acl, KERNLOCK_POOL_TAG);
 
     if (!NT_SUCCESS(status)) {
         FltUnregisterFilter(g_FilterHandle);
+        g_FilterHandle = NULL;
         return status;
     }
 
     status = FltStartFiltering(g_FilterHandle);
     if (!NT_SUCCESS(status)) {
         FltCloseCommunicationPort(g_ServerPort);
+        g_ServerPort = NULL;
         FltUnregisterFilter(g_FilterHandle);
+        g_FilterHandle = NULL;
     }
-
     return status;
 }

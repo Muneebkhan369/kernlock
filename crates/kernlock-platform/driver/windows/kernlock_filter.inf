@@ -39,6 +39,11 @@ LoadOrderGroup   = "FSFilter Anti-Virus"
 AddReg           = MiniFilter.AddRegistry
 
 [MiniFilter.AddRegistry]
+; Persisted Strict mode defaults ON so the driver is fail-closed from
+; first load, before any daemon connects. install.ps1 overwrites this
+; (and DaemonImagePath/DaemonServiceSid) from its parameters before
+; loading the driver. See README.md "Authentication design".
+HKR,"Parameters","StrictMode",0x00010001,0x1
 HKR,,"DebugFlags",0x00010001,0x0
 HKR,,"SupportedFeatures",0x00010001,0x3
 HKR,"Instances","DefaultInstance",0x00000000,%DefaultInstance%
