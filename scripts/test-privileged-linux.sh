@@ -135,7 +135,7 @@ run_installed_system_phase() {
     MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
     echo "daemon MainPID=$MAINPID mnt_ns=$(readlink /proc/$MAINPID/ns/mnt) host_mnt_ns=$(readlink /proc/self/ns/mnt)"
     # API: fresh install mode + provider health, then Protection blocking.
-    python3 - <<'PYEOF'
+    python3 - >/tmp/kernlock-installed-py.log 2>&1 <<'PYEOF' || { echo "::error title=installed python phase::$(tail -n 20 /tmp/kernlock-installed-py.log | tr '\n' ' ')"; exit 1; }
 import json, urllib.request, pathlib, subprocess, sys, time
 token = pathlib.Path("/var/lib/kernlock/auth.token").read_text().strip() if pathlib.Path("/var/lib/kernlock/auth.token").exists() else subprocess.check_output(["sudo","cat","/var/lib/kernlock/auth.token"]).decode().strip()
 def call(method, path, body=None):
