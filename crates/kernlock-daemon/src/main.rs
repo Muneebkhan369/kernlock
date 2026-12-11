@@ -48,6 +48,16 @@ enum Commands {
         #[command(subcommand)]
         action: QuarantineAction,
     },
+    /// Print redacted diagnostics JSON (no token/paths by default)
+    Diagnostics {
+        #[arg(long)]
+        include_paths: bool,
+    },
+    /// Database check / consistent backup (never overwrites)
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Generate a comprehensive security report
     Report {
         #[arg(long, default_value = "markdown")]
@@ -69,6 +79,12 @@ enum Commands {
         #[arg(long, help = "Path to write the output SignedThreatBundle JSON")]
         output: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum DbAction {
+    Check,
+    Backup { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +180,22 @@ async fn main() -> Result<()> {
             QuarantineAction::Delete { id } => {
                 engine.delete_quarantine(id)?;
                 println!("Deleted quarantine record {}", id);
+            }
+        },
+        Commands::Diagnostics { include_paths } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&engine.diagnostics(include_paths))?
+            );
+        }
+        Commands::Db { action } => match action {
+            DbAction::Check => println!(
+                "{}",
+                serde_json::to_string_pretty(&engine.storage.check()?)?
+            ),
+            DbAction::Backup { path } => {
+                engine.storage.backup_to(&path)?;
+                println!("Database backup written to {}", path.display());
             }
         },
         Commands::Report { format } => {

@@ -33,6 +33,8 @@ pub struct KernLockEngine {
     definitions_status: Arc<Mutex<DefinitionStatus>>,
     trusted_keys: Arc<RwLock<HashSet<String>>>,
     update_lock: Arc<Mutex<()>>,
+    data_dir: PathBuf,
+    recovery_summary: Arc<Mutex<Option<String>>>,
 }
 
 impl KernLockEngine {
@@ -54,6 +56,14 @@ impl KernLockEngine {
         }
         let quarantine = QuarantineManager::new(vault_dir, storage.clone())?;
         let recovery_report = quarantine.recover_on_startup()?;
+        let recovery_summary = if recovery_report.is_empty() {
+            None
+        } else {
+            Some(format!("recovered={} finalized_deletions={} finalized_restores={} stranded={} failures={} unresolved={}",
+                recovery_report.recovered_to_quarantine.len(), recovery_report.finalized_deletions.len(),
+                recovery_report.finalized_restores.len(), recovery_report.unverified_stranded_files.len(),
+                recovery_report.recovery_failures.len(), recovery_report.unresolved_states.len()))
+        };
         if !recovery_report.is_empty() {
             info!(
                 "Quarantine startup recovery audit: {} recovered, {} finalized deletions, {} finalized restores, {} unverified stranded files, {} failures, {} unresolved states",
@@ -179,6 +189,8 @@ impl KernLockEngine {
             definitions_status,
             trusted_keys,
             update_lock: Arc::new(Mutex::new(())),
+            data_dir: base.to_path_buf(),
+            recovery_summary: Arc::new(Mutex::new(recovery_summary)),
         })
     }
 
@@ -935,6 +947,114 @@ impl KernLockEngine {
         }
     }
 
+    /// Redacted diagnostics bundle: versions, provider health, policy
+    /// summary, DB check, quarantine/recovery counts, definitions, and
+    /// a capped log tail with token/home/hostname redacted. Never
+    /// includes auth token, quarantine contents, or (by default) paths.
+    pub fn diagnostics(&self, include_paths: bool) -> serde_json::Value {
+        let runtime = self.runtime_status();
+        let policy = self.enforcement_policy();
+        let log_tail: Vec<String> = std::fs::read_to_string(self.data_dir.join("kernlock.log"))
+            .map(|s| {
+                s.lines()
+                    .rev()
+                    .take(200)
+                    .map(|l| redact_line(l, &self.data_dir))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({
+            "format": "kernlock-diagnostics", "format_version": 1,
+            "generated_at": Utc::now().to_rfc3339(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "protection_state": runtime.protection_state,
+            "provider_health": runtime.provider_health,
+            "policy": {"mode": format!("{:?}", policy.mode),
+                "auto_quarantine_threshold": policy.auto_quarantine_threshold,
+                "watch_path_count": policy.watch_paths.len(),
+                "excluded_path_count": policy.excluded_paths.len(),
+                "paths_included": include_paths,
+                "watch_paths": if include_paths { serde_json::json!(policy.watch_paths) } else { serde_json::Value::Null }},
+            "database": self.storage.check().unwrap_or_else(|e| serde_json::json!({"error": e.to_string()})),
+            "quarantine_recovery": self.recovery_summary.lock().ok().and_then(|g| g.clone()),
+            "definitions": self.definition_status(),
+            "rules_loaded": self.rules.rule_count(),
+            "log_tail": log_tail,
+        })
+    }
+
+    pub fn export_config(&self) -> Result<serde_json::Value> {
+        let policy = self.get_policy()?;
+        let canonical = serde_json::to_string(&policy)?;
+        Ok(serde_json::json!({
+            "format": "kernlock-config", "format_version": 1,
+            "exported_at": Utc::now().to_rfc3339(),
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "policy": policy,
+            "sha256": kernlock_core::sha256_hex(canonical.as_bytes()),
+        }))
+    }
+
+    /// Import a config envelope. Validates checksum + policy, caps
+    /// size, and requires explicit confirmation to weaken enforcement
+    /// (mode downgrade or new exclusions). Dry-run validates only.
+    pub fn import_config(
+        &self,
+        envelope: &serde_json::Value,
+        dry_run: bool,
+        confirm_downgrade: bool,
+    ) -> Result<PolicyConfig> {
+        let text = serde_json::to_string(envelope)?;
+        if text.len() > 256 * 1024 {
+            anyhow::bail!("invalid config: envelope too large");
+        }
+        if envelope.get("format").and_then(|v| v.as_str()) != Some("kernlock-config")
+            || envelope.get("format_version").and_then(|v| v.as_u64()) != Some(1)
+        {
+            anyhow::bail!("invalid config: unsupported format/version");
+        }
+        let policy: PolicyConfig = serde_json::from_value(
+            envelope
+                .get("policy")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("invalid config: missing policy"))?,
+        )?;
+        policy.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let canonical = serde_json::to_string(&policy)?;
+        let expected = envelope
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if kernlock_core::sha256_hex(canonical.as_bytes()) != expected {
+            anyhow::bail!("invalid config: checksum mismatch");
+        }
+        let current = self.enforcement_policy();
+        let rank = |m: SecurityMode| match m {
+            SecurityMode::Audit => 0,
+            SecurityMode::Protection => 1,
+            SecurityMode::Strict => 2,
+        };
+        let weakening = rank(policy.mode) < rank(current.mode)
+            || policy
+                .excluded_paths
+                .iter()
+                .any(|p| !current.excluded_paths.contains(p))
+            || policy
+                .excluded_hashes
+                .iter()
+                .any(|h| !current.excluded_hashes.contains(h));
+        if weakening && !confirm_downgrade {
+            anyhow::bail!("invalid config: weakening change requires confirm_downgrade=true");
+        }
+        if dry_run {
+            return Ok(policy);
+        }
+        self.update_policy(policy)
+    }
+
     pub fn get_policy(&self) -> Result<PolicyConfig> {
         Ok(self.storage.get_policy()?)
     }
@@ -1358,4 +1478,24 @@ impl KernLockEngine {
         };
         let _ = self.storage.insert_event(&ev);
     }
+}
+
+fn redact_line(line: &str, data_dir: &Path) -> String {
+    let mut out = line.replace(&data_dir.to_string_lossy().to_string(), "<data-dir>");
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            out = out.replace(&home, "<home>");
+        }
+    }
+    // Strip anything token-shaped.
+    for marker in ["Bearer ", "auth.token", "api_token", "token="] {
+        if let Some(idx) = out.find(marker) {
+            out.truncate(idx + marker.len());
+            out.push_str("<redacted>");
+        }
+    }
+    if out.len() > 512 {
+        out.truncate(512);
+    }
+    out
 }

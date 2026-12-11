@@ -229,6 +229,51 @@ impl Storage {
         Ok(())
     }
 
+    /// Integrity/schema report for diagnostics; never mutates.
+    pub fn check(&self) -> Result<serde_json::Value, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        let mut counts = serde_json::Map::new();
+        for table in [
+            "security_events",
+            "threat_alerts",
+            "quarantine_records",
+            "scan_jobs",
+        ] {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or(-1);
+            counts.insert(table.to_string(), serde_json::json!(n));
+        }
+        Ok(
+            serde_json::json!({"schema_version": version, "supported_schema_version": SCHEMA_VERSION,
+            "integrity": integrity, "counts": counts}),
+        )
+    }
+
+    /// Consistent backup via VACUUM INTO. Refuses to overwrite an
+    /// existing file; sets 0600 on Unix. Caller chooses destination.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), StorageError> {
+        if dest.exists() {
+            return Err(StorageError::Corrupt(format!(
+                "backup destination exists: {}",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        }
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
     pub fn schema_version(&self) -> Result<i64, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
         Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)

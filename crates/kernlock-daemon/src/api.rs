@@ -179,6 +179,9 @@ pub fn build_router(
         .route("/api/definitions/update", post(update_definitions_endpoint))
         .route("/api/report", get(get_report))
         .route("/api/report/markdown", get(get_report_markdown))
+        .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/config/export", get(export_config))
+        .route("/api/config/import", post(import_config))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             security_middleware,
@@ -471,6 +474,37 @@ async fn update_definitions_endpoint(
     state
         .engine
         .update_definitions(bundle)
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ImportConfigRequest {
+    envelope: serde_json::Value,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    confirm_downgrade: bool,
+}
+async fn get_diagnostics(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.diagnostics(false))
+}
+async fn export_config(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    state
+        .engine
+        .export_config()
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+async fn import_config(
+    State(state): State<AppState>,
+    Json(req): Json<ImportConfigRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    state
+        .engine
+        .import_config(&req.envelope, req.dry_run, req.confirm_downgrade)
         .map(Json)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))
 }
