@@ -48,6 +48,7 @@ fn user_facing_claims_are_honest() {
         "ProtectSystem=",
         "ProtectKernelTunables=",
         "ProtectControlGroups=",
+        "ProtectKernelLogs=",
         "PrivateTmp=true",
         "PrivateDevices=true",
     ] {

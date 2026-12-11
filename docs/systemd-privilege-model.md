@@ -17,9 +17,11 @@ re-proving host enforcement in the privileged installed-system test.
 Forbidden until so proven: `ProtectSystem=`, `ProtectHome=`,
 `PrivateTmp=`, `PrivateDevices=`, `ReadWritePaths=`/`ReadOnlyPaths=`/
 `InaccessiblePaths=` (bind mounts), `DynamicUser=`, `RootDirectory=`,
-and the less obvious `ProtectKernelTunables=`/`ProtectControlGroups=`,
-which also imply a mount namespace (the final-review CI run caught
-this via the namespace assertion).
+and the less obvious `ProtectKernelTunables=`/`ProtectControlGroups=`/
+`ProtectKernelLogs=` (bind-mounts `/dev/kmsg`), which also imply a
+mount namespace. Final-review CI proved this: with those directives
+the daemon ran in `mnt:[4026532296]` vs host `mnt:[4026531832]` and
+the namespace assertion failed the job, as designed.
 The acceptance test asserts the daemon's `/proc/<MainPID>/ns/mnt`
 equals the host namespace and that a blocked fixture is denied with
 KernLock journal/API evidence.
@@ -42,7 +44,7 @@ capabilities. Ambient = bounding set so the set survives exec exactly.
 
 ## Hardening applied (no mount namespace)
 
-`ProtectKernelModules/Logs`, `ProtectHostname`, `ProtectClock`, `LockPersonality`,
+`ProtectHostname`, `ProtectClock`, `LockPersonality`,
 `RestrictRealtime`, `RestrictSUIDSGID`, `MemoryDenyWriteExecute`,
 `SystemCallArchitectures=native`,
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` (loopback API),
