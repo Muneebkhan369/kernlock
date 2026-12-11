@@ -311,13 +311,41 @@ pub struct CapabilityStatus {
     pub details: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Structured provider health: protection state must be derived from
+/// real native-provider evidence, never from daemon/binary presence or
+/// a probe connection alone. Fields are optional per platform; absent
+/// means not proven, not assumed good.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProviderHealth {
+    pub provider: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<DateTime<Utc>>,
+    pub last_verdict: Option<String>,
+    #[serde(default)]
+    pub monitored_mounts: Vec<String>,
+    #[serde(default)]
+    pub unmonitored_mounts: Vec<String>,
+    pub overflow_count: Option<u64>,
+    pub worker_count: Option<usize>,
+    pub driver_loaded: Option<bool>,
+    pub authorized_connection: Option<bool>,
+    pub strict_acked: Option<bool>,
+    pub activation_state: Option<String>,
+    pub entitlement_available: Option<bool>,
+    pub heartbeat_age_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlatformRuntimeStatus {
     pub protection_state: String,
     pub monitor_health: String,
     pub state_reason: Option<String>,
     pub platform_name: String,
     pub enforcement_mechanism: String,
+    #[serde(default)]
+    pub provider_health: ProviderHealth,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

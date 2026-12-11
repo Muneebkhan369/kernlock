@@ -34,6 +34,8 @@ struct StatusResponse {
     state_reason: Option<String>,
     platform_name: String,
     enforcement_mechanism: String,
+    provider_health: kernlock_core::ProviderHealth,
+    version: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -210,7 +212,9 @@ pub fn build_router(
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "kernlockd" }))
+    Json(
+        serde_json::json!({ "status": "ok", "service": "kernlockd", "version": env!("CARGO_PKG_VERSION") }),
+    )
 }
 
 async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -228,6 +232,8 @@ async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         state_reason: runtime_status.state_reason,
         platform_name: runtime_status.platform_name,
         enforcement_mechanism: runtime_status.enforcement_mechanism,
+        provider_health: runtime_status.provider_health,
+        version: env!("CARGO_PKG_VERSION"),
     })
 }
 

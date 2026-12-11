@@ -550,13 +550,9 @@ impl PlatformSecurityProvider for MacOsSecurityProvider {
             },
             CapabilityStatus {
                 name: "Full Disk Access (FDA) Permission".to_string(),
-                supported: es_active,
-                enforcement_available: es_active,
-                active_mode: if es_active {
-                    "Granted".to_string()
-                } else {
-                    "Not Granted or Not Checked".to_string()
-                },
+                supported: false,
+                enforcement_available: false,
+                active_mode: "Unknown (not queried; heartbeat does not prove FDA)".to_string(),
                 details: "Endpoint Security clients require Full Disk Access granted in macOS System Settings -> Privacy & Security."
                     .to_string(),
             },
@@ -673,6 +669,23 @@ impl PlatformSecurityProvider for MacOsSecurityProvider {
         };
 
         PlatformRuntimeStatus {
+            provider_health: kernlock_core::ProviderHealth {
+                provider: "macos_endpoint_security".to_string(),
+                state: protection_state.clone(),
+                reason: state_reason.clone(),
+                checked_at: Some(chrono::Utc::now()),
+                activation_state: Some("unknown_not_queried".to_string()),
+                entitlement_available: None,
+                heartbeat_age_secs: if health.last_heartbeat_timestamp > 0 {
+                    Some(
+                        EndpointSecurityClient::now_secs()
+                            .saturating_sub(health.last_heartbeat_timestamp),
+                    )
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
             protection_state,
             monitor_health,
             state_reason,

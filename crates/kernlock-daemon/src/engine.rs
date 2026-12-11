@@ -362,12 +362,24 @@ impl KernLockEngine {
         let policy = self.storage.get_policy().unwrap_or_default();
         let (protection_state, monitor_health, state_reason) = self.get_protection_state();
         let provider_status = self.provider.runtime_enforcement_status(policy.mode);
+        let mut provider_health = provider_status.provider_health;
+        provider_health.state = protection_state.clone();
+        provider_health.reason = state_reason.clone();
+        provider_health.checked_at = Some(chrono::Utc::now());
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            if let Some(m) = guard.as_ref() {
+                provider_health.monitored_mounts = m.monitored_mounts();
+                provider_health.unmonitored_mounts = m.unmonitored_mounts();
+                provider_health.overflow_count = Some(m.overflow_count());
+            }
+        }
         kernlock_core::PlatformRuntimeStatus {
             protection_state,
             monitor_health,
             state_reason,
             platform_name: provider_status.platform_name,
             enforcement_mechanism: provider_status.enforcement_mechanism,
+            provider_health,
         }
     }
 
@@ -913,7 +925,8 @@ impl KernLockEngine {
             let rules = self.rules.clone();
             let engine_for_policy = self.clone();
             let policy_provider = Arc::new(move || engine_for_policy.enforcement_policy());
-            let client = kernlock_platform::windows::MinifilterClient::new();
+            // Shared client: provider health must observe this loop.
+            let client = self.provider.minifilter_client().unwrap_or_default();
             client.start(rules, policy_provider, move |event, alert| {
                 let _ = engine.storage.insert_event(&event);
                 let _ = engine.storage.insert_alert(&alert);

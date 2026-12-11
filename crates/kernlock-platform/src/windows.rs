@@ -541,6 +541,9 @@ pub struct ExecutionResponseMessage {
 pub enum MinifilterDriverStatus {
     NotInstalled,
     InstalledNotRunning,
+    /// Port accepted a probe connection; production verdict loop is
+    /// NOT proven connected. Must never yield Active.
+    ProbeOnly,
     Connected,
     CommunicationError,
 }
@@ -624,6 +627,8 @@ pub struct MinifilterClient {
     connected: Arc<AtomicBool>,
     #[allow(dead_code)]
     active_port: Arc<std::sync::Mutex<Option<usize>>>,
+    last_verdict: Arc<std::sync::Mutex<Option<String>>>,
+    strict_acked: Arc<AtomicBool>,
 }
 
 impl MinifilterClient {
@@ -631,6 +636,8 @@ impl MinifilterClient {
         Self {
             connected: Arc::new(AtomicBool::new(false)),
             active_port: Arc::new(std::sync::Mutex::new(None)),
+            last_verdict: Arc::new(std::sync::Mutex::new(None)),
+            strict_acked: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -667,6 +674,8 @@ impl MinifilterClient {
                         );
                         return false;
                     }
+                    self.strict_acked
+                        .store(mode == SecurityMode::Strict, Ordering::Release);
                     return true;
                 }
             }
@@ -718,7 +727,7 @@ impl MinifilterClient {
                 unsafe {
                     flt_ffi::FilterClose(h_port);
                 }
-                MinifilterDriverStatus::Connected
+                MinifilterDriverStatus::ProbeOnly
             } else {
                 MinifilterDriverStatus::NotInstalled
             }
@@ -1307,6 +1316,8 @@ impl MinifilterClient {
         {
             let connected = self.connected.clone();
             let active_port = self.active_port.clone();
+            let last_verdict = self.last_verdict.clone();
+            let strict_acked = self.strict_acked.clone();
             std::thread::spawn(move || {
                 let port_name_wide: Vec<u16> =
                     FILTER_PORT_NAME.encode_utf16().chain(Some(0)).collect();
@@ -1348,6 +1359,10 @@ impl MinifilterClient {
                     }
 
                     connected.store(true, Ordering::Release);
+                    strict_acked.store(
+                        current_policy.mode == SecurityMode::Strict,
+                        Ordering::Release,
+                    );
                     last_synced_mode = Some(current_policy.mode);
                     if let Ok(mut guard) = active_port.lock() {
                         *guard = Some(h_port as usize);
@@ -1421,6 +1436,13 @@ impl MinifilterClient {
                         }
                         let raw_reply_data =
                             Self::new().evaluate_request(&msg.data, &rules, &policy, &on_threat);
+                        if let Ok(mut lv) = last_verdict.lock() {
+                            *lv = Some(format!(
+                                "{:?} at {}",
+                                raw_reply_data.verdict,
+                                chrono::Utc::now().to_rfc3339()
+                            ));
+                        }
 
                         let mut reply = FilterReply {
                             status: 0,
@@ -1443,6 +1465,9 @@ impl MinifilterClient {
                         }
                     }
 
+                    if let Ok(mut guard) = active_port.lock() {
+                        *guard = None;
+                    }
                     unsafe {
                         flt_ffi::FilterClose(h_port);
                     }
@@ -1528,14 +1553,10 @@ impl PlatformSecurityProvider for WindowsSecurityProvider {
             },
             CapabilityStatus {
                 name: "Process Creation Interception (PsSetCreateProcessNotifyRoutineEx)".to_string(),
-                supported: driver_connected,
-                enforcement_available: driver_connected,
-                active_mode: if driver_connected {
-                    "Active (Kernel process notify routine)".to_string()
-                } else {
-                    "Unavailable (Kernel driver not loaded)".to_string()
-                },
-                details: "Kernel process notification routine intercepts process spawn events and queries user-mode verdict."
+                supported: false,
+                enforcement_available: false,
+                active_mode: "Unsupported (no such routine in driver)".to_string(),
+                details: "Not implemented; interception is via FLTMGR create/section-sync callbacks only."
                     .to_string(),
             },
             CapabilityStatus {
@@ -1595,6 +1616,11 @@ impl PlatformSecurityProvider for WindowsSecurityProvider {
                 "Failed".to_string(),
                 Some("Filter Manager communication error with kernlock_filter.sys".to_string()),
             ),
+            MinifilterDriverStatus::ProbeOnly => (
+                "Degraded".to_string(),
+                "Degraded".to_string(),
+                Some("Minifilter port accepts probe connections but the authorized production verdict loop is not proven connected; not Active.".to_string()),
+            ),
             MinifilterDriverStatus::Connected => {
                 if requested_mode == SecurityMode::Audit {
                     (
@@ -1613,6 +1639,22 @@ impl PlatformSecurityProvider for WindowsSecurityProvider {
         };
 
         PlatformRuntimeStatus {
+            provider_health: kernlock_core::ProviderHealth {
+                provider: "windows_minifilter".to_string(),
+                state: protection_state.clone(),
+                reason: state_reason.clone(),
+                checked_at: Some(chrono::Utc::now()),
+                last_verdict: self
+                    .minifilter
+                    .last_verdict
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone()),
+                driver_loaded: Some(driver_status != MinifilterDriverStatus::NotInstalled),
+                authorized_connection: Some(self.minifilter.is_connected()),
+                strict_acked: Some(self.minifilter.strict_acked.load(Ordering::Acquire)),
+                ..Default::default()
+            },
             protection_state,
             monitor_health,
             state_reason,
@@ -1621,6 +1663,9 @@ impl PlatformSecurityProvider for WindowsSecurityProvider {
         }
     }
 
+    fn minifilter_client(&self) -> Option<MinifilterClient> {
+        Some(self.minifilter.clone())
+    }
     fn list_processes(
         &self,
         _rules: &RuleEngine,

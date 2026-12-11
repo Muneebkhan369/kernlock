@@ -1033,8 +1033,8 @@ export default function App() {
                         </span>
                       </td>
                       <td>
-                        <span className={`badge ${c.enforcement_available ? "sev-low" : "sev-info"}`}>
-                          {c.enforcement_available ? "Active" : "Audit Only"}
+                        <span className={`badge ${c.enforcement_available && isKernelEnforcing ? "sev-low" : "sev-info"}`}>
+                          {c.enforcement_available ? (isKernelEnforcing ? "Enforcing" : "Available, not enforcing") : "Unavailable"}
                         </span>
                       </td>
                       <td>{c.active_mode}</td>
