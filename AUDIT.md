@@ -161,3 +161,29 @@ Three parallel audit reports arrived after §1–§8 were written. Their finding
 | **Other Linux gaps**: only `FAN_OPEN_PERM\|FAN_OPEN_EXEC_PERM` (no `FAN_ACCESS`/`FAN_MODIFY`/`FAN_CLOSE_WRITE` — writes are never blocked, only later open/exec); queue overflow sets `Degraded` but never recovers to `Running` without restart (**fixed in code P14**: resync re-verifies marks and recovers; dropped events counted); `stop()` closes the fd while the loop thread may still be in `poll`/`read` (fd reuse) (**fixed in code P14**: wake pipe + reader join before fd close, response writes serialized against close, pending events answered by shutdown policy); no signal handler (daemon-level, still open); `linux.rs scan_recursive` uses `fs::read()` (whole file) with unbounded recursion; `scanner.rs` bypasses `max_scan_file_size_mb`; watcher `mpsc::channel(256)` + `blocking_send` can stall; persistence checks miss `/usr/lib/systemd/system`, timers, user crontabs, `at`, `.bash_profile`, and hardcode `enabled:true`; ELF is 64-bit W+X only; hash signatures include a dead 40-char CRLF-EICAR entry and an `"abc"` canary; service unit lacks `NoNewPrivileges`/`ProtectSystem`/`PrivateTmp` hardening and runs as root with `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH` | **PARTIALLY IMPLEMENTED / NOT IMPLEMENTED** as noted per item |
 | **Other daemon/frontend gaps**: missing Host/Origin headers pass the middleware check (Bearer still required); no rate-limit or body-size limit; definitions tab hardcodes `Status: Active` (`App.tsx:1270`); TS/Rust type drift (`SecurityEvent.metadata`, `FileScanResult.confidence`, `RuleMatch.category`, `DetectionRuleDef.target/category`); packaged `rules/builtin_rules.yaml` is never read (rules are compile-time `include_str!`); version `0.1.0` hardcoded in 5 places; duplicate `kernlock.service` at repo root and in `packaging/systemd/` | **PARTIALLY IMPLEMENTED / NOT IMPLEMENTED** as noted per item |
 
+
+## 10. Addendum — P14 Priority 3 macOS (code implemented, runtime BLOCKED)
+
+Supersedes §3.3/§7 items 1 and 7 in part. Implemented in code:
+Swift activation host (`extension/macos/host/SystemExtensionManager.swift`:
+activation/deactivation, needsUserApproval/willCompleteAfterReboot/
+didFail/replacement decision, no fake Active state; CI
+`swiftc -typecheck` fail-loud), packaging script + plist/bundle-id
+consistency checks (`extension/macos/scripts/`, CI checks the built
+`.systemextension` and signed entitlements), ES health in `main.c`
+(subscription state, last-event age, startup/subscribe errors to the
+daemon, signal cleanup with `es_unsubscribe`/`es_delete_client`,
+heartbeat reconnect backoff, strict JSON verdict parsing, and
+cdhash/team_id/signing_id/deadline/message_id in verdict queries),
+daemon/Rust heartbeat protocol v1 validation (unproven `active`
+downgraded to `Degraded`, stale subscription/last-event never
+`Active`, last-event age in protection state), and
+`extension/macos/ACTIVATION_RUNBOOK.md`.
+
+Still **BLOCKED / unverified**: Apple Endpoint Security entitlement
+grant, real Team ID signing/notarization, Swift host linkage into the
+Tauri binary, and every activation/approval/FDA/enforcement behaviour
+on a real Mac. CI ad-hoc signing proves only that the entitlement
+string embeds. macOS protection must not be reported Active without
+a validated subscribed heartbeat, and this addendum does not change
+the §8 not-production-ready verdict.

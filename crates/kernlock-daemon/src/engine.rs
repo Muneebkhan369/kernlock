@@ -733,6 +733,27 @@ impl KernLockEngine {
                                             .get("is_exec")
                                             .and_then(|v| v.as_bool())
                                             .unwrap_or(false);
+                                        // ES metadata from main.c (all
+                                        // optional for old clients):
+                                        // message_id is echoed so the
+                                        // client can strictly match the
+                                        // verdict to its request;
+                                        // cdhash/team_id/deadline are
+                                        // accepted and type-checked but
+                                        // never trusted as a verdict.
+                                        let message_id =
+                                            val.get("message_id").and_then(|v| v.as_u64());
+                                        let _cdhash = val
+                                            .get("cdhash")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| s.len() <= 128);
+                                        let _team_id = val
+                                            .get("team_id")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| s.len() <= 64);
+                                        let _deadline_remaining_ms = val
+                                            .get("deadline_remaining_ms")
+                                            .and_then(|v| v.as_u64());
 
                                         let policy = eng.get_policy().unwrap_or_default();
                                         let mode_str = match policy.mode {
@@ -743,16 +764,16 @@ impl KernLockEngine {
 
                                         let blocked = eng
                                             .evaluate_authorization_request(path_str, pid, is_exec);
-                                        let resp = if blocked {
-                                            format!(
-                                                "{{\"verdict\":\"block\",\"mode\":\"{}\"}}\n",
-                                                mode_str
-                                            )
-                                        } else {
-                                            format!(
-                                                "{{\"verdict\":\"allow\",\"mode\":\"{}\"}}\n",
-                                                mode_str
-                                            )
+                                        let verdict_str = if blocked { "block" } else { "allow" };
+                                        let resp = match message_id {
+                                            Some(id) => format!(
+                                                "{{\"verdict\":\"{}\",\"mode\":\"{}\",\"message_id\":{}}}\n",
+                                                verdict_str, mode_str, id
+                                            ),
+                                            None => format!(
+                                                "{{\"verdict\":\"{}\",\"mode\":\"{}\"}}\n",
+                                                verdict_str, mode_str
+                                            ),
                                         };
                                         let _ = writer.write_all(resp.as_bytes()).await;
                                         let _ = writer.flush().await;
@@ -805,7 +826,66 @@ impl KernLockEngine {
                                             );
                                             continue;
                                         }
-                                        eng.provider.record_heartbeat(client, pid, status);
+                                        // Detailed fields: when present
+                                        // they must have the right JSON
+                                        // type — a wrong-typed field is a
+                                        // malformed frame, rejected whole
+                                        // rather than silently dropped
+                                        // (dropping subscription_state
+                                        // would still be safe: validation
+                                        // downgrades active to Degraded).
+                                        let opt_string = |key: &str| -> Option<Option<String>> {
+                                            match val.get(key) {
+                                                None | Some(serde_json::Value::Null) => Some(None),
+                                                Some(v) => v
+                                                    .as_str()
+                                                    .filter(|s| s.len() <= 256)
+                                                    .map(|s| Some(s.to_string())),
+                                            }
+                                        };
+                                        let opt_u64 = |key: &str| -> Option<Option<u64>> {
+                                            match val.get(key) {
+                                                None | Some(serde_json::Value::Null) => Some(None),
+                                                Some(v) => v.as_u64().map(Some),
+                                            }
+                                        };
+                                        let (subscription_state, extension_version, error) = match (
+                                            opt_string("subscription_state"),
+                                            opt_string("extension_version"),
+                                            opt_string("error"),
+                                        ) {
+                                            (Some(a), Some(b), Some(c)) => (a, b, c),
+                                            _ => {
+                                                warn!("Rejected heartbeat with malformed string field");
+                                                continue;
+                                            }
+                                        };
+                                        let (last_event_age_secs, protocol_version) = match (
+                                            opt_u64("last_event_age_secs"),
+                                            opt_u64("protocol_version"),
+                                        ) {
+                                            (Some(a), Some(b)) => (a, b),
+                                            _ => {
+                                                warn!("Rejected heartbeat with malformed numeric field");
+                                                continue;
+                                            }
+                                        };
+                                        let heartbeat = kernlock_platform::macos::NativeHeartbeat {
+                                            client: client.to_string(),
+                                            pid,
+                                            status: status.to_string(),
+                                            subscription_state,
+                                            last_event_age_secs,
+                                            extension_version,
+                                            protocol_version,
+                                            error,
+                                        };
+                                        if let Err(reason) =
+                                            eng.provider.record_heartbeat_detailed(&heartbeat)
+                                        {
+                                            warn!("Rejected heartbeat: {}", reason);
+                                            continue;
+                                        }
                                         let _ = writer
                                             .write_all(
                                                 b"{\"status\":\"ok\",\"acknowledged\":true}\n",

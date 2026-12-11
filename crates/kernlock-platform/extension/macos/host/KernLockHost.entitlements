@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Host-app (KernLock.app) entitlements — PLACEHOLDER / TEMPLATE.
+
+  `com.apple.developer.system-extension.install` is required for the
+  host app to submit OSSystemExtensionRequest activation requests.
+  It is a restricted entitlement: it only takes effect when bound to a
+  real Apple Developer Team ID (REPLACE_WITH_TEAM_ID in
+  package-macos.sh / project settings) via a provisioning profile.
+  Ad-hoc or placeholder signing in CI does NOT grant it, and this file
+  alone does not authorize activation on any Mac.
+
+  The Endpoint Security entitlement itself
+  (com.apple.developer.endpoint-security.client) belongs on the
+  .systemextension bundle, not the host; see
+  ../com.kernlock.security.dext/kernlock.entitlements.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.developer.system-extension.install</key>
+    <true/>
+</dict>
+</plist>
