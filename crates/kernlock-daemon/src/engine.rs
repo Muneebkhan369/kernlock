@@ -594,11 +594,20 @@ impl KernLockEngine {
 
         tokio::spawn(async move {
             let primary_dir = Path::new("/var/run/kernlock");
-            let sock_path = if std::fs::create_dir_all(primary_dir).is_ok() {
-                primary_dir.join("kernlock.sock")
+            let (sock_path, used_fallback) = if std::fs::create_dir_all(primary_dir).is_ok() {
+                (primary_dir.join("kernlock.sock"), false)
             } else {
-                fallback_path
+                // Native clients try /var/run/kernlock first, then
+                // $KERNLOCK_SOCKET_PATH, then this fallback path (see
+                // extension/macos/main.c connect_daemon_socket). Log it
+                // explicitly so a split-path misconfiguration is visible.
+                warn!(
+                    "Cannot create /var/run/kernlock; Unix socket falls back to {}. Native clients must use KERNLOCK_SOCKET_PATH or the data-dir fallback.",
+                    fallback_path.display()
+                );
+                (fallback_path.clone(), true)
             };
+            let _ = used_fallback;
 
             if sock_path.exists() {
                 let _ = std::fs::remove_file(&sock_path);
@@ -702,17 +711,58 @@ impl KernLockEngine {
                                         let _ = writer.write_all(resp.as_bytes()).await;
                                         let _ = writer.flush().await;
                                     } else if action == Some("heartbeat") {
-                                        let client = val
+                                        // Hardened heartbeat: no defaults.
+                                        // A missing client/status or pid<=0
+                                        // must NOT flip the client to Active
+                                        // — previously any local process could
+                                        // send {"action":"heartbeat"} and
+                                        // fabricate Active/enforcing. The pid
+                                        // must also be a live process.
+                                        let client = match val
                                             .get("client")
                                             .and_then(|v| v.as_str())
-                                            .unwrap_or("endpoint_security");
-                                        let pid =
-                                            val.get("pid").and_then(|v| v.as_i64()).unwrap_or(0)
-                                                as i32;
-                                        let status = val
+                                        {
+                                            Some(c) => c,
+                                            None => {
+                                                warn!(
+                                                    "Rejected heartbeat with missing client field"
+                                                );
+                                                continue;
+                                            }
+                                        };
+                                        let pid = match val.get("pid").and_then(|v| v.as_i64()) {
+                                            Some(p) if p > 0 && p <= i32::MAX as i64 => p as i32,
+                                            _ => {
+                                                warn!(
+                                                    "Rejected heartbeat with missing/invalid pid"
+                                                );
+                                                continue;
+                                            }
+                                        };
+                                        let status = match val
                                             .get("status")
                                             .and_then(|v| v.as_str())
-                                            .unwrap_or("active");
+                                        {
+                                            Some(s) => s,
+                                            None => {
+                                                warn!(
+                                                    "Rejected heartbeat with missing status field"
+                                                );
+                                                continue;
+                                            }
+                                        };
+                                        // Liveness check: kill(pid, 0) == 0
+                                        // means the process exists (no signal
+                                        // sent). A dead/fabricated pid is
+                                        // rejected instead of recorded.
+                                        let pid_alive = unsafe { libc::kill(pid, 0) } == 0;
+                                        if !pid_alive {
+                                            warn!(
+                                                "Rejected heartbeat for non-existent pid {}",
+                                                pid
+                                            );
+                                            continue;
+                                        }
                                         eng.provider.record_heartbeat(client, pid, status);
                                         let _ = writer
                                             .write_all(

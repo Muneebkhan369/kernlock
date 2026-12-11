@@ -18,6 +18,60 @@
 #include <bsm/libbsm.h>
 
 #define KERNLOCK_DAEMON_SOCKET_PATH "/var/run/kernlock/kernlock.sock"
+#define KERNLOCK_DAEMON_SOCKET_FALLBACK_SUFFIX "/.local/share/kernlock/kernlock.sock"
+
+/* Connect to the daemon socket, trying the primary path, then
+ * $KERNLOCK_SOCKET_PATH, then the per-user data-dir fallback.
+ * The daemon falls back to <data_dir>/kernlock.sock when it cannot
+ * create /var/run/kernlock (non-root); without this, extension and
+ * daemon could listen/connect on different paths with no error. */
+static int connect_daemon_socket(void) {
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 250000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+
+    const char *paths[3];
+    char fallback_path[PATH_MAX];
+    paths[0] = KERNLOCK_DAEMON_SOCKET_PATH;
+    paths[1] = getenv("KERNLOCK_SOCKET_PATH");
+    const char *home = getenv("HOME");
+    if (home != NULL) {
+        snprintf(fallback_path, sizeof(fallback_path), "%s%s", home,
+                 KERNLOCK_DAEMON_SOCKET_FALLBACK_SUFFIX);
+        paths[2] = fallback_path;
+    } else {
+        paths[2] = NULL;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (paths[i] == NULL || paths[i][0] == '\0') continue;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, paths[i], sizeof(addr.sun_path) - 1);
+        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) return sock;
+    }
+    close(sock);
+    return -1;
+}
+
+/* Best-effort status report to the daemon (e.g. ES client creation
+ * failure). The daemon maps status to NotEntitled/NotPermitted/Failed
+ * instead of staying NotInstalled forever. */
+static void send_daemon_status(const char *status) {
+    int sock = connect_daemon_socket();
+    if (sock < 0) return;
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+             "{\"action\":\"heartbeat\",\"client\":\"endpoint_security\",\"pid\":%d,\"status\":\"%s\"}\n",
+             getpid(), status);
+    ssize_t w = write(sock, msg, strlen(msg));
+    (void)w;
+    close(sock);
+}
 
 // Operational mode (can be updated via daemon IPC)
 typedef enum {
@@ -80,25 +134,8 @@ static void extract_token_string(const es_string_token_t *token, char *out_buf, 
  *  -1 = Communication error / Daemon unreachable
  */
 static int query_daemon_verdict(const char *path, pid_t pid, pid_t ppid, int is_exec) {
-    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sock = connect_daemon_socket();
     if (sock < 0) {
-        return -1;
-    }
-
-    // Set 250ms socket timeout to respect EndpointSecurity deadline
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 250000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, KERNLOCK_DAEMON_SOCKET_PATH, sizeof(addr.sun_path) - 1);
-
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(sock);
         return -1;
     }
 
@@ -196,24 +233,8 @@ static int is_deadline_imminent(const es_message_t *message) {
  * Send periodic heartbeat to user-mode daemon to confirm native client health.
  */
 static void send_daemon_heartbeat(void) {
-    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sock = connect_daemon_socket();
     if (sock < 0) return;
-
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, KERNLOCK_DAEMON_SOCKET_PATH, sizeof(addr.sun_path) - 1);
-
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(sock);
-        return;
-    }
 
     char heartbeat_json[256];
     snprintf(heartbeat_json, sizeof(heartbeat_json),
@@ -286,8 +307,9 @@ static void handle_auth_exec(es_client_t *client, const es_message_t *message) {
         printf("[KernLock ES] BLOCKED execution: %s (PID: %d, PPID: %d)\n", executable_path, pid, ppid);
         es_respond_auth_result(client, message, ES_AUTH_RESULT_DENY, false);
     } else if (verdict == 0) {
-        // Clean binary verified
-        es_respond_auth_result(client, message, ES_AUTH_RESULT_ALLOW, true);
+        // Clean binary verified. cache=false: a file modified after this
+        // allow must be re-checked, not auto-allowed by ES caching.
+        es_respond_auth_result(client, message, ES_AUTH_RESULT_ALLOW, false);
     } else {
         // Daemon unreachable / timeout fallback
         es_auth_result_t fallback = (g_current_mode == MODE_STRICT) ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW;
@@ -309,6 +331,15 @@ static void handle_auth_open(es_client_t *client, const es_message_t *message) {
 
     if (message->process != NULL && message->process->is_platform_binary) {
         es_respond_auth_result(client, message, ES_AUTH_RESULT_ALLOW, true);
+        return;
+    }
+
+    if (message->process == NULL) {
+        // No attributing process: cannot validate the opener. Never
+        // dereference message->process below (previously a NULL deref
+        // crashed the root ES client). Fail closed in Strict mode.
+        es_auth_result_t fallback = (g_current_mode == MODE_STRICT) ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW;
+        es_respond_auth_result(client, message, fallback, false);
         return;
     }
 
@@ -334,7 +365,9 @@ static void handle_auth_open(es_client_t *client, const es_message_t *message) {
         printf("[KernLock ES] BLOCKED file open: %s (PID: %d)\n", file_path, pid);
         es_respond_auth_result(client, message, ES_AUTH_RESULT_DENY, false);
     } else if (verdict == 0) {
-        es_respond_auth_result(client, message, ES_AUTH_RESULT_ALLOW, true);
+        // cache=false: re-check on every open; a cached allow would
+        // survive a file modification after this check.
+        es_respond_auth_result(client, message, ES_AUTH_RESULT_ALLOW, false);
     } else {
         // Daemon unreachable or malformed response -> policy fallback
         es_auth_result_t fallback = (g_current_mode == MODE_STRICT) ? ES_AUTH_RESULT_DENY : ES_AUTH_RESULT_ALLOW;
@@ -362,13 +395,20 @@ int main(int argc, const char * argv[]) {
 
     if (result != ES_NEW_CLIENT_RESULT_SUCCESS) {
         fprintf(stderr, "[KernLock ES] Failed to create EndpointSecurity client (Error code: %d)\n", result);
+        const char *status = "failed";
         if (result == ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED) {
             fprintf(stderr, "[KernLock ES] Error: Application lacks Full Disk Access or System Extension authorization.\n");
+            status = "not_permitted";
         } else if (result == ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED) {
             fprintf(stderr, "[KernLock ES] Error: Application lacks 'com.apple.developer.endpoint-security.client' entitlement.\n");
+            status = "not_entitled";
         } else if (result == ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED) {
             fprintf(stderr, "[KernLock ES] Error: Must be run as root (superuser).\n");
+            status = "not_permitted";
         }
+        // Report to the daemon before exiting so it does not stay
+        // NotInstalled forever and can distinguish the failure cause.
+        send_daemon_status(status);
         return 1;
     }
 
@@ -380,6 +420,7 @@ int main(int argc, const char * argv[]) {
 
     if (es_subscribe(g_client, events, sizeof(events) / sizeof(events[0])) != ES_RETURN_SUCCESS) {
         fprintf(stderr, "[KernLock ES] Failed to subscribe to ES events.\n");
+        send_daemon_status("failed");
         es_delete_client(g_client);
         return 1;
     }
