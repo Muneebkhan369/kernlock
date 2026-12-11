@@ -9,8 +9,8 @@ This document provides a comprehensive technical overview of the real platform i
 | Platform | Subsystem / Mechanism | Kernel / Driver Interface | User-Mode Interception | Execution Blocking Capability | Status & Honest Reporting |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Linux** | `fanotify` (FAN_CLASS_CONTENT) | `FAN_OPEN_PERM` & `FAN_OPEN_EXEC_PERM` | `crates/kernlock-platform/src/fanotify.rs` | Supported (`FAN_OPEN_EXEC_PERM`) | **Active** when monitor running; **Standby** when probed but stopped; **Degraded** on overflow; **Unavailable** on non-root / unprivileged kernels. |
-| **Windows** | Filter Manager (`FLTMGR`) Minifilter | `IRP_MJ_CREATE` (`FILE_EXECUTE`) & `IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION` (`SyncTypeCreateSection`) | `crates/kernlock-platform/src/windows.rs` | Supported via `kernlock_filter.sys` (Altitude `325000`) | **Active** when driver connected; **Audit Fallback** when driver not installed or WHQL unsigned. |
-| **macOS** | Endpoint Security Framework (`ESF`) | `ES_EVENT_TYPE_AUTH_EXEC` & `ES_EVENT_TYPE_AUTH_OPEN` | `/var/run/kernlock/kernlock.sock` (0600 permissions) | Supported via System Extension (`main.c`) | **Active** when System Extension and socket connected; **Unavailable** when not installed / not entitled. |
+| **Windows** | Filter Manager (`FLTMGR`) Minifilter | `IRP_MJ_CREATE` (`FILE_EXECUTE`) & `IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION` (`SyncTypeCreateSection`) | `crates/kernlock-platform/src/windows.rs` | Supported via `kernlock_filter.sys` (Altitude `325000`) | Implemented, build-verified only; runtime BLOCKED (no VM/WHQL/altitude). Never Active from a probe connection alone. |
+| **macOS** | Endpoint Security Framework (`ESF`) | `ES_EVENT_TYPE_AUTH_EXEC` & `ES_EVENT_TYPE_AUTH_OPEN` | `/var/run/kernlock/kernlock.sock` (0600 permissions) | Supported via System Extension (`main.c`) | Implemented, build-verified only; runtime BLOCKED (Apple entitlement/activation). Heartbeat claim alone is not activation proof. |
 
 ---
 
@@ -18,7 +18,7 @@ This document provides a comprehensive technical overview of the real platform i
 
 ### Kernel Permission Event Loop
 - Initialized via `libc::fanotify_init(FAN_CLASS_CONTENT | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY | O_LARGEFILE | O_CLOEXEC)`.
-- Mounts monitored: marks `/` (`FAN_MARK_MOUNT`) with `FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM`.
+- Mounts monitored: marks every selected non-pseudo mount (`FAN_MARK_MOUNT`), tracks hot-plug/unmount via mountinfo, Degraded while any selected mount is unmarked with `FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM`.
 - Mount discovery reports actively monitored filesystems vs unmonitored pseudo-filesystems (`/proc`, `/sys`, `/dev`, `/run`).
 
 ### Permission-Response Write Recovery Policy
