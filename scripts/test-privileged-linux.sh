@@ -105,14 +105,94 @@ run_privileged_suite() {
     echo "==> Linux Privileged Acceptance Passed: single-target and multi-mount/hot-plug execution blocking verified in kernel."
 }
 
+# --- P15 installed-system phase -------------------------------------------
+# Exercises the actual .deb + systemd service + production daemon on the
+# CI runner (systemd host). This is installed-system evidence for the
+# paths below; it is NOT reboot/early-boot/USB evidence (needs a VM).
+# Cleanup trap: never leave the runner enforcing or the package installed.
+installed_cleanup() {
+    $SUDO systemctl stop kernlock.service 2>/dev/null || true
+    $SUDO dpkg --purge kernlock >/dev/null 2>&1 || true
+}
+run_installed_system_phase() {
+    echo "==> P15 installed-system phase: building .deb"
+    ./scripts/package-deb.sh >/tmp/kernlock-deb-build.log 2>&1 || { tail -n 40 /tmp/kernlock-deb-build.log; emit_failure_annotation "deb build" "$(tail -n 40 /tmp/kernlock-deb-build.log)"; exit 1; }
+    DEB=$(ls target/debian/kernlock_*.deb | head -n 1)
+    [ -n "$DEB" ] || { echo "ERROR: .deb not found" >&2; exit 1; }
+    dpkg-deb -I "$DEB" | grep -q "Depends:" || { echo "ERROR: control lacks Depends" >&2; exit 1; }
+    trap installed_cleanup EXIT
+    echo "==> Installing $DEB"
+    $SUDO dpkg -i "$DEB"
+    $SUDO systemctl is-enabled kernlock.service
+    $SUDO systemctl is-active kernlock.service
+    [ "$(stat -c %a /var/lib/kernlock)" = "700" ] || { echo "ERROR: /var/lib/kernlock not 0700" >&2; exit 1; }
+    [ "$(stat -c %U /usr/bin/kernlock)" = "root" ] || { echo "ERROR: binary not root-owned" >&2; exit 1; }
+    MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
+    echo "daemon MainPID=$MAINPID mnt_ns=$(readlink /proc/$MAINPID/ns/mnt) host_mnt_ns=$(readlink /proc/self/ns/mnt)"
+    # API: fresh install mode + provider health, then Protection blocking.
+    python3 - <<'PYEOF'
+import json, urllib.request, pathlib, subprocess, sys, time
+token = pathlib.Path("/var/lib/kernlock/auth.token").read_text().strip() if pathlib.Path("/var/lib/kernlock/auth.token").exists() else subprocess.check_output(["sudo","cat","/var/lib/kernlock/auth.token"]).decode().strip()
+def call(method, path, body=None):
+    req = urllib.request.Request("http://127.0.0.1:17420"+path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer "+token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+for _ in range(30):
+    try:
+        status = call("GET", "/api/status"); break
+    except Exception:
+        time.sleep(1)
+else:
+    sys.exit("daemon API never came up")
+print("fresh-install protection_state=", status["protection_state"], "mode=", status["policy"]["mode"],
+      "provider=", status.get("provider_health", {}).get("provider"))
+assert status["policy"]["mode"] == "audit", "fresh install must start in Audit (documented)"
+pol = status["policy"]; pol["mode"] = "protection"
+call("PUT", "/api/policy", pol)
+pathlib.Path("/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
+pathlib.Path("/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
+subprocess.run(["chmod","+x","/tmp/kernlock-benign.sh","/tmp/kernlock-evil.sh"], check=True)
+out = subprocess.run(["/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
+assert "benign-ok" in out.stdout, f"benign blocked: {out}"
+out = subprocess.run(["/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
+assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
+print("[EVIDENCE] installed daemon Protection blocking verified (benign allowed, EICAR denied)")
+PYEOF
+    echo "==> Restart + kill -9 recovery"
+    $SUDO systemctl restart kernlock.service
+    $SUDO systemctl is-active kernlock.service
+    MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
+    $SUDO kill -9 "$MAINPID" || true
+    for i in $(seq 1 30); do
+        if $SUDO systemctl is-active --quiet kernlock.service; then break; fi
+        sleep 1
+    done
+    $SUDO systemctl is-active kernlock.service
+    echo "[EVIDENCE] installed service restart and kill-9 recovery verified"
+    echo "==> Remove + purge"
+    $SUDO dpkg -r kernlock
+    [ ! -e /usr/bin/kernlock ] || { echo "ERROR: binary remains after remove" >&2; exit 1; }
+    [ -d /var/lib/kernlock ] || { echo "ERROR: state dir should survive remove" >&2; exit 1; }
+    $SUDO dpkg --purge kernlock
+    [ ! -e /var/lib/kernlock ] || { echo "ERROR: state dir remains after purge" >&2; exit 1; }
+    trap - EXIT
+    echo "==> P15 installed-system phase passed"
+}
+
 echo "==> Running Linux Privileged Fanotify Execution Blocking Acceptance Test..."
 if [ "$(id -u)" -eq 0 ]; then
     echo "==> Running with root (CAP_SYS_ADMIN)..."
     export KERNLOCK_REQUIRE_PRIVILEGED=1
+    SUDO=""
     run_privileged_suite env KERNLOCK_REQUIRE_PRIVILEGED=1
+    run_installed_system_phase
 elif sudo -n true 2>/dev/null; then
     echo "==> Running with passwordless sudo (CAP_SYS_ADMIN)..."
+    SUDO="sudo"
     run_privileged_suite sudo env KERNLOCK_REQUIRE_PRIVILEGED=1
+    run_installed_system_phase
 elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
     echo "==> Interactive terminal detected. Prompting for sudo access to run kernel fanotify test..."
     if sudo -v; then
@@ -130,3 +210,4 @@ else
     echo "==> Diagnostic check completed. NOTE: Kernel protection was NOT verified because CAP_SYS_ADMIN was absent."
     exit 77
 fi
+

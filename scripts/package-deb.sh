@@ -7,7 +7,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-VERSION="0.1.0"
+VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+[ -n "$VERSION" ] || { echo "version not found in Cargo.toml" >&2; exit 1; }
 ARCH="$(uname -m)"
 
 case "${ARCH}" in
@@ -60,6 +61,8 @@ Version: ${VERSION}
 Section: admin
 Priority: optional
 Architecture: ${DEB_ARCH}
+Depends: libc6 (>= 2.31)
+Recommends: systemd
 Maintainer: KernLock Security Team <support@kernlock.security>
 Description: KernLock Endpoint Security Daemon
  Detect. Block. Explain.
@@ -78,10 +81,14 @@ mkdir -p /var/lib/kernlock/quarantine
 chmod 0700 /var/lib/kernlock
 chmod 0700 /var/lib/kernlock/quarantine
 
-# Reload systemd and enable/start service if systemd is active
+if [ "$1" != "configure" ]; then exit 0; fi
+# Reload systemd and enable/start service if systemd is active.
+# Respect an admin-masked unit: never force-enable it on upgrade.
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable kernlock.service
+    if [ "$(systemctl is-enabled kernlock.service 2>/dev/null || true)" != "masked" ]; then
+        systemctl enable kernlock.service
+    fi
     systemctl restart kernlock.service
     if ! systemctl is-active --quiet kernlock.service; then
         echo "ERROR: kernlock.service failed to activate after installation" >&2
@@ -99,7 +106,10 @@ cat <<'EOF' > "${PKG_DIR}/DEBIAN/prerm"
 #!/bin/sh
 set -e
 
-# Stop service before removal
+# Stop/disable only on remove/deconfigure, NOT on upgrade (postinst
+# restarts; stopping+disabling mid-upgrade left protection off if the
+# upgrade then failed).
+case "$1" in remove|deconfigure) ;; *) exit 0 ;; esac
 if [ -d /run/systemd/system ]; then
     systemctl stop kernlock.service || true
     systemctl disable kernlock.service || true
@@ -121,16 +131,21 @@ fi
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/kernlock
     rm -rf /etc/kernlock
+    rm -rf /run/kernlock
 fi
 
 exit 0
 EOF
 chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
 
+printf '/etc/kernlock/builtin_rules.yaml\n' > "${PKG_DIR}/DEBIAN/conffiles"
+(cd "${PKG_DIR}" && find usr lib etc -type f -exec md5sum {} + > DEBIAN/md5sums)
 echo "==> Building Debian package..."
+chmod 0755 "${PKG_DIR}/DEBIAN"
 dpkg-deb --build --root-owner-group "${PKG_DIR}"
 
 DEB_FILE="${REPO_ROOT}/target/debian/${PACKAGE_NAME}_${VERSION}_${DEB_ARCH}.deb"
 echo "==> Package successfully created at: ${DEB_FILE}"
+(cd "$(dirname "${DEB_FILE}")" && sha256sum "$(basename "${DEB_FILE}")" > "$(basename "${DEB_FILE}").sha256")
 ls -lh "${DEB_FILE}"
 dpkg -c "${DEB_FILE}"
