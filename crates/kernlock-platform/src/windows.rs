@@ -1463,10 +1463,11 @@ impl MinifilterClient {
                         }
                         let raw_reply_data =
                             Self::new().evaluate_request(&msg.data, &rules, &policy, &on_threat);
+                        let verdict_code = raw_reply_data.verdict;
                         if let Ok(mut lv) = last_verdict.lock() {
                             *lv = Some(format!(
-                                "{:?} at {}",
-                                raw_reply_data.verdict,
+                                "{} at {}",
+                                verdict_code,
                                 chrono::Utc::now().to_rfc3339()
                             ));
                         }
