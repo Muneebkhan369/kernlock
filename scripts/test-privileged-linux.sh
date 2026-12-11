@@ -156,12 +156,12 @@ print("fresh-install protection_state=", status["protection_state"], "mode=", st
 assert status["policy"]["mode"] == "audit", "fresh install must start in Audit (documented)"
 pol = status["policy"]; pol["mode"] = "protection"
 call("PUT", "/api/policy", pol)
-pathlib.Path("/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
-pathlib.Path("/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
-subprocess.run(["chmod","+x","/tmp/kernlock-benign.sh","/tmp/kernlock-evil.sh"], check=True)
-out = subprocess.run(["/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
+pathlib.Path("/var/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
+pathlib.Path("/var/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
+subprocess.run(["chmod","+x","/var/tmp/kernlock-benign.sh","/var/tmp/kernlock-evil.sh"], check=True)
+out = subprocess.run(["/var/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
 assert "benign-ok" in out.stdout, f"benign blocked: {out}"
-out = subprocess.run(["/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
+out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
 assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
 print("[EVIDENCE] installed daemon Protection blocking verified (benign allowed, EICAR denied)")
 PYEOF
