@@ -75,7 +75,11 @@ run_and_verify_test() {
         exit 1
     fi
     echo "$output"
-    if ! echo "$output" | grep -q "test $test_name \.\.\. ok"; then
+    # The test's own [PASSED]/[EVIDENCE] lines interleave between
+    # "test <name> ..." and "ok" under --nocapture, so match the
+    # harness summary instead (exactly one test, zero failures);
+    # the evidence-marker grep below remains mandatory.
+    if ! echo "$output" | grep -q "test result: ok\. 1 passed; 0 failed"; then
         emit_failure_annotation "$test_name did not run/pass" "$output"
         echo "ERROR: $test_name did not run and pass!" >&2
         exit 1
