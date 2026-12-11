@@ -34,11 +34,24 @@ fn test_fanotify_support_probe_and_capability_consistency() {
         assert!(caps.fallback_reason.is_some());
     }
 
-    // Verify mount identification
+    // Verify mount identification: pseudo/system mounts are excluded, and
+    // every selected mount is accounted for as monitored or unmonitored.
+    // (Unmonitored is empty only when every selected mount was marked;
+    // without CAP_SYS_ADMIN nothing can be marked, so it is non-empty.)
     assert!(
-        !probe.unmonitored_mounts.is_empty(),
-        "unmonitored mounts must be discovered"
+        !probe.excluded_mounts.is_empty(),
+        "pseudo/system mounts must be discovered and excluded"
     );
+    assert!(
+        !probe.monitored_mounts.is_empty() || !probe.unmonitored_mounts.is_empty(),
+        "selected mounts must be reported as monitored or unmonitored"
+    );
+    if !probe.supported {
+        assert!(
+            probe.monitored_mounts.is_empty() && !probe.unmonitored_mounts.is_empty(),
+            "unsupported probe must not claim any monitored mounts"
+        );
+    }
 }
 
 #[test]

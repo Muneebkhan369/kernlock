@@ -321,6 +321,25 @@ impl KernLockEngine {
         }
     }
 
+    pub fn fanotify_health_reason(&self) -> Option<String> {
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            guard.as_ref().and_then(|m| m.health_reason())
+        } else {
+            None
+        }
+    }
+
+    pub fn fanotify_unmonitored_mounts(&self) -> Vec<String> {
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            guard
+                .as_ref()
+                .map(|m| m.unmonitored_mounts())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn inject_fanotify_monitor_for_testing(
         &self,
         monitor: kernlock_platform::fanotify::FanotifyPermissionMonitor,
@@ -364,15 +383,28 @@ impl KernLockEngine {
                 );
             }
 
-            // 2. Queue overflow / degraded state: MUST NEVER report Active!
+            // 2. Degraded state (queue overflow, unmarked mounts, no exec
+            // blocking): MUST NEVER report Active!
             if f_health == kernlock_platform::fanotify::FanotifyMonitorHealth::Degraded {
                 return (
                     "Degraded".to_string(),
                     "Degraded".to_string(),
-                    Some(
+                    Some(self.fanotify_health_reason().unwrap_or_else(|| {
                         "Kernel event queue overflowed: some events were dropped; enforcement degraded"
-                            .to_string(),
-                    ),
+                            .to_string()
+                    })),
+                );
+            }
+
+            // 2b. Running loop but incomplete mount coverage: binaries on
+            // unmarked mounts execute unblocked, so never Active even if
+            // health somehow says Running.
+            let unmonitored_mounts = self.fanotify_unmonitored_mounts();
+            if fanotify_active && !unmonitored_mounts.is_empty() {
+                return (
+                    "Degraded".to_string(),
+                    "Degraded".to_string(),
+                    kernlock_platform::fanotify::unmonitored_mounts_reason(&unmonitored_mounts),
                 );
             }
 

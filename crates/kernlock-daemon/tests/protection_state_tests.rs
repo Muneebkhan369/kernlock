@@ -147,3 +147,61 @@ fn test_protection_state_stopped() {
         assert!(reason.unwrap().contains("stopped"));
     }
 }
+
+#[test]
+fn test_protection_state_unmarked_mounts_never_shows_active() {
+    let tmp = TempDir::new().unwrap();
+    let engine = KernLockEngine::init(tmp.path()).unwrap();
+
+    // Monitor loop running and health Running, but /home could not be
+    // marked: binaries there execute unblocked, so never Active.
+    let monitor = FanotifyPermissionMonitor::new_mock_with_mounts(
+        FanotifyMonitorHealth::Running,
+        true,
+        vec!["/ (ext4)".to_string()],
+        vec!["/home (ext4): fanotify_mark failed: Operation not permitted".to_string()],
+    );
+    engine.inject_fanotify_monitor_for_testing(monitor);
+
+    let policy = PolicyConfig {
+        mode: SecurityMode::Protection,
+        ..Default::default()
+    };
+    engine.update_policy(policy).unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        let (state, health, reason) = engine.get_protection_state();
+        assert_eq!(state, "Degraded");
+        assert_eq!(health, "Degraded");
+        assert_ne!(state, "Active", "Unmarked mounts must never show Active!");
+        let reason = reason.unwrap();
+        assert!(
+            reason.contains("/home"),
+            "reason must name the gap: {reason}"
+        );
+        assert!(reason.contains("execute unblocked"), "reason: {reason}");
+    }
+}
+
+#[test]
+fn test_protection_state_degraded_reason_names_unmarked_mounts() {
+    let tmp = TempDir::new().unwrap();
+    let engine = KernLockEngine::init(tmp.path()).unwrap();
+
+    let monitor = FanotifyPermissionMonitor::new_mock_with_mounts(
+        FanotifyMonitorHealth::Degraded,
+        true,
+        vec!["/ (ext4)".to_string()],
+        vec!["/tmp (tmpfs): fanotify_mark failed: Operation not permitted".to_string()],
+    );
+    engine.inject_fanotify_monitor_for_testing(monitor);
+
+    #[cfg(target_os = "linux")]
+    {
+        let (state, health, reason) = engine.get_protection_state();
+        assert_eq!(state, "Degraded");
+        assert_eq!(health, "Degraded");
+        assert!(reason.unwrap().contains("/tmp"));
+    }
+}
