@@ -115,8 +115,72 @@ installed_cleanup() {
     if [ $rc -ne 0 ]; then
         echo "::error title=installed-system phase failed::exit $rc last_cmd=${KERNLOCK_LAST_CMD:-unknown}; journal: $($SUDO journalctl -u kernlock.service -n 20 --no-pager 2>/dev/null | tail -n 20 | tr '\n' ' ')"
     fi
+    # Cleanup must work even when a test failed: stop enforcement,
+    # unmask (masking test), purge package/state, remove fixtures.
     $SUDO systemctl stop kernlock.service 2>/dev/null || true
+    $SUDO systemctl unmask kernlock.service 2>/dev/null || true
     $SUDO dpkg --purge kernlock >/dev/null 2>&1 || true
+    $SUDO rm -f /var/tmp/kernlock-benign.sh /var/tmp/kernlock-evil.sh 2>/dev/null || true
+}
+# assert_api_blocking <label>: benign allowed, EICAR fixture denied
+# with permission error, denial attributable to KernLock via API
+# threat history + journal, mount coverage via provider health.
+assert_api_blocking() {
+    python3 - "$1" >/tmp/kernlock-installed-py.log 2>&1 <<'PYEOF' || { echo "::error title=installed python phase::$(tail -n 20 /tmp/kernlock-installed-py.log | tr '\n' ' ')"; exit 1; }
+import json, urllib.request, pathlib, subprocess, sys, time
+label = sys.argv[1]
+token = subprocess.check_output(["sudo","cat","/var/lib/kernlock/auth.token"]).decode().strip()
+def call(method, path, body=None):
+    req = urllib.request.Request("http://127.0.0.1:17420"+path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer "+token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+status = None
+for _ in range(30):
+    try:
+        status = call("GET", "/api/status"); break
+    except Exception:
+        time.sleep(1)
+assert status, "daemon API never came up"
+ph = status.get("provider_health", {})
+print(label, "protection_state=", status["protection_state"], "mode=", status["policy"]["mode"],
+      "provider=", ph.get("provider"), "monitored=", ph.get("monitored_mounts"),
+      "unmonitored=", ph.get("unmonitored_mounts"))
+if label == "fresh":
+    assert status["policy"]["mode"] == "audit", "fresh install must start in Audit (documented)"
+    pol = status["policy"]; pol["mode"] = "protection"
+    call("PUT", "/api/policy", pol)
+    time.sleep(2)
+    status = call("GET", "/api/status"); ph = status.get("provider_health", {})
+assert "/" in (ph.get("monitored_mounts") or []), f"root mount not monitored: {ph}"
+if ph.get("unmonitored_mounts"):
+    assert status["protection_state"].lower() not in ("active", "protected"), \
+        f"reported {status['protection_state']} with unmonitored mounts {ph['unmonitored_mounts']}"
+pathlib.Path("/var/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
+pathlib.Path("/var/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
+subprocess.run(["chmod","+x","/var/tmp/kernlock-benign.sh","/var/tmp/kernlock-evil.sh"], check=True)
+out = subprocess.run(["/var/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
+assert "benign-ok" in out.stdout, f"benign blocked: {out}"
+denied = False
+try:
+    out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
+    assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
+    denied = out.returncode != 0
+except PermissionError:
+    denied = True
+assert denied, "EICAR fixture was not permission-denied"
+for _ in range(15):
+    hist = call("GET", "/api/threats/history")
+    if "kernlock-evil.sh" in json.dumps(hist):
+        break
+    time.sleep(1)
+else:
+    sys.exit(f"no KernLock threat record for fixture: {str(hist)[:500]}")
+print(f"[EVIDENCE] {label}: benign allowed, EICAR permission-denied, threat recorded by KernLock")
+PYEOF
+    $SUDO journalctl -u kernlock.service --no-pager 2>/dev/null | grep -i "kernlock-evil" >/dev/null \
+        || { echo "ERROR: journal lacks KernLock blocking evidence for fixture" >&2; exit 1; }
 }
 run_installed_system_phase() {
     echo "==> P15 installed-system phase: building .deb"
@@ -133,58 +197,59 @@ run_installed_system_phase() {
     [ "$(stat -c %a /var/lib/kernlock)" = "700" ] || { echo "ERROR: /var/lib/kernlock not 0700" >&2; exit 1; }
     [ "$(stat -c %U /usr/bin/kernlock)" = "root" ] || { echo "ERROR: binary not root-owned" >&2; exit 1; }
     MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
-    echo "daemon MainPID=$MAINPID mnt_ns=$(readlink /proc/$MAINPID/ns/mnt) host_mnt_ns=$(readlink /proc/self/ns/mnt)"
-    # API: fresh install mode + provider health, then Protection blocking.
-    python3 - >/tmp/kernlock-installed-py.log 2>&1 <<'PYEOF' || { echo "::error title=installed python phase::$(tail -n 20 /tmp/kernlock-installed-py.log | tr '\n' ' ')"; exit 1; }
-import json, urllib.request, pathlib, subprocess, sys, time
-token = pathlib.Path("/var/lib/kernlock/auth.token").read_text().strip() if pathlib.Path("/var/lib/kernlock/auth.token").exists() else subprocess.check_output(["sudo","cat","/var/lib/kernlock/auth.token"]).decode().strip()
-def call(method, path, body=None):
-    req = urllib.request.Request("http://127.0.0.1:17420"+path, method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": "Bearer "+token, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read())
-for _ in range(30):
-    try:
-        status = call("GET", "/api/status"); break
-    except Exception:
-        time.sleep(1)
-else:
-    sys.exit("daemon API never came up")
-print("fresh-install protection_state=", status["protection_state"], "mode=", status["policy"]["mode"],
-      "provider=", status.get("provider_health", {}).get("provider"))
-assert status["policy"]["mode"] == "audit", "fresh install must start in Audit (documented)"
-pol = status["policy"]; pol["mode"] = "protection"
-call("PUT", "/api/policy", pol)
-pathlib.Path("/var/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
-pathlib.Path("/var/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
-subprocess.run(["chmod","+x","/var/tmp/kernlock-benign.sh","/var/tmp/kernlock-evil.sh"], check=True)
-out = subprocess.run(["/var/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
-assert "benign-ok" in out.stdout, f"benign blocked: {out}"
-try:
-    out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
-    assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
-except PermissionError:
-    pass  # fanotify FAN_DENY surfaces as EPERM on exec: blocked
-print("[EVIDENCE] installed daemon Protection blocking verified (benign allowed, EICAR denied)")
-PYEOF
+    DAEMON_NS=$($SUDO readlink "/proc/$MAINPID/ns/mnt")
+    HOST_NS=$($SUDO readlink /proc/1/ns/mnt)
+    echo "daemon MainPID=$MAINPID mnt_ns=$DAEMON_NS host_mnt_ns=$HOST_NS"
+    [ "$DAEMON_NS" = "$HOST_NS" ] || { echo "ERROR: daemon in private mount namespace ($DAEMON_NS != $HOST_NS); fanotify would not cover host" >&2; exit 1; }
+    CAPEFF=$($SUDO awk '/^CapEff:/{print $2}' "/proc/$MAINPID/status")
+    python3 -c "import sys; c=int(sys.argv[1],16); assert c>>21 & 1, 'CAP_SYS_ADMIN missing'; assert not (c>>19 & 1), 'CAP_SYS_PTRACE must not be granted'; print('[EVIDENCE] CapEff ok: SYS_ADMIN present, SYS_PTRACE absent')" "$CAPEFF"
+    assert_api_blocking fresh
+    echo "==> Upgrade (reinstall same .deb): prerm upgrade must not stop/disable"
+    $SUDO dpkg -i "$DEB"
+    $SUDO systemctl is-enabled kernlock.service >/dev/null
+    $SUDO systemctl is-active kernlock.service >/dev/null
+    assert_api_blocking after-upgrade
     echo "==> Restart + kill -9 recovery"
     $SUDO systemctl restart kernlock.service
-    $SUDO systemctl is-active kernlock.service
-    MAINPID=$($SUDO systemctl show -p MainPID --value kernlock.service)
-    $SUDO kill -9 "$MAINPID" || true
+    $SUDO systemctl is-active kernlock.service >/dev/null
+    OLD_PID=$($SUDO systemctl show -p MainPID --value kernlock.service)
+    $SUDO kill -9 "$OLD_PID"
+    NEW_PID=0
     for i in $(seq 1 30); do
-        if $SUDO systemctl is-active --quiet kernlock.service; then break; fi
+        NEW_PID=$($SUDO systemctl show -p MainPID --value kernlock.service 2>/dev/null || echo 0)
+        if [ "$NEW_PID" != "0" ] && [ "$NEW_PID" != "$OLD_PID" ] && $SUDO systemctl is-active --quiet kernlock.service; then break; fi
         sleep 1
     done
-    $SUDO systemctl is-active kernlock.service
-    echo "[EVIDENCE] installed service restart and kill-9 recovery verified"
+    [ "$NEW_PID" != "0" ] && [ "$NEW_PID" != "$OLD_PID" ] || { echo "ERROR: no new MainPID after kill-9 (old=$OLD_PID new=$NEW_PID)" >&2; exit 1; }
+    echo "[EVIDENCE] kill-9 recovery: MainPID $OLD_PID -> $NEW_PID"
+    assert_api_blocking after-kill9
+    echo "==> Stopped daemon must not report Active (API unreachable)"
+    $SUDO systemctl stop kernlock.service
+    if curl -sf --max-time 3 http://127.0.0.1:17420/api/health >/dev/null 2>&1; then
+        echo "ERROR: API still responding after systemctl stop" >&2; exit 1
+    fi
+    $SUDO systemctl start kernlock.service
+    assert_api_blocking after-restart
     echo "==> Remove + purge"
     $SUDO dpkg -r kernlock
     [ ! -e /usr/bin/kernlock ] || { echo "ERROR: binary remains after remove" >&2; exit 1; }
     [ -d /var/lib/kernlock ] || { echo "ERROR: state dir should survive remove" >&2; exit 1; }
     $SUDO dpkg --purge kernlock
     [ ! -e /var/lib/kernlock ] || { echo "ERROR: state dir remains after purge" >&2; exit 1; }
+    echo "==> Masked-unit maintainer-script behaviour"
+    $SUDO systemctl mask kernlock.service
+    $SUDO dpkg -i "$DEB"
+    [ "$($SUDO systemctl is-enabled kernlock.service 2>/dev/null || true)" = "masked" ] \
+        || { echo "ERROR: install unmasked the unit" >&2; exit 1; }
+    if $SUDO systemctl is-active --quiet kernlock.service; then
+        echo "ERROR: masked unit was started by install" >&2; exit 1
+    fi
+    echo "[EVIDENCE] masked unit respected on install (not enabled/started, install succeeded)"
+    $SUDO systemctl unmask kernlock.service
+    $SUDO systemctl enable --now kernlock.service
+    $SUDO systemctl is-active kernlock.service >/dev/null
+    $SUDO dpkg --purge kernlock
+    [ ! -e /var/lib/kernlock ] || { echo "ERROR: state remains after final purge" >&2; exit 1; }
     trap - EXIT DEBUG
     echo "==> P15 installed-system phase passed"
 }

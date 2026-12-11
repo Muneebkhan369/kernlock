@@ -64,11 +64,12 @@ Architecture: ${DEB_ARCH}
 Depends: libc6 (>= 2.31)
 Recommends: systemd
 Maintainer: KernLock Security Team <support@kernlock.security>
-Description: KernLock Endpoint Security Daemon
+Description: KernLock Endpoint Security Daemon (early-stage)
  Detect. Block. Explain.
- Next-generation cross-platform endpoint security and antivirus application
- with real-time kernel execution blocking, atomic quarantine recovery,
- and signed threat intelligence.
+ Early-stage Linux-first endpoint security daemon: fanotify execution
+ blocking, static scanning and reversible quarantine. Not a complete
+ antivirus and not production-ready; Windows/macOS native enforcement
+ is build-verified only. YARA is not implemented.
 EOF
 
 # Generate postinst script
@@ -86,9 +87,13 @@ if [ "$1" != "configure" ]; then exit 0; fi
 # Respect an admin-masked unit: never force-enable it on upgrade.
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    if [ "$(systemctl is-enabled kernlock.service 2>/dev/null || true)" != "masked" ]; then
-        systemctl enable kernlock.service
+    if [ "$(systemctl is-enabled kernlock.service 2>/dev/null || true)" = "masked" ]; then
+        # Admin-masked unit: respect it. Do not enable, start, or fail
+        # the install; protection stays off until the admin unmasks.
+        echo "WARNING: kernlock.service is masked; not enabling or starting it" >&2
+        exit 0
     fi
+    systemctl enable kernlock.service
     systemctl restart kernlock.service
     if ! systemctl is-active --quiet kernlock.service; then
         echo "ERROR: kernlock.service failed to activate after installation" >&2
