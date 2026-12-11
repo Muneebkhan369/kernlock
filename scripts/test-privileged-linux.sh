@@ -201,8 +201,10 @@ run_installed_system_phase() {
     DAEMON_NS=$($SUDO readlink "/proc/$MAINPID/ns/mnt")
     HOST_NS=$($SUDO readlink /proc/1/ns/mnt)
     echo "daemon MainPID=$MAINPID mnt_ns=$DAEMON_NS host_mnt_ns=$HOST_NS"
+    echo "ns-cap-check pid=$MAINPID daemon_ns=$DAEMON_NS host_ns=$HOST_NS" > /tmp/kernlock-stage
     [ "$DAEMON_NS" = "$HOST_NS" ] || { echo "ERROR: daemon in private mount namespace ($DAEMON_NS != $HOST_NS); fanotify would not cover host" >&2; exit 1; }
     CAPEFF=$($SUDO awk '/^CapEff:/{print $2}' "/proc/$MAINPID/status")
+    echo "ns-cap-check pid=$MAINPID daemon_ns=$DAEMON_NS host_ns=$HOST_NS capeff=$CAPEFF" > /tmp/kernlock-stage
     python3 -c "import sys; c=int(sys.argv[1],16); assert c>>21 & 1, 'CAP_SYS_ADMIN missing'; assert not (c>>19 & 1), 'CAP_SYS_PTRACE must not be granted'; print('[EVIDENCE] CapEff ok: SYS_ADMIN present, SYS_PTRACE absent')" "$CAPEFF"
     echo api-fresh > /tmp/kernlock-stage
     assert_api_blocking fresh
