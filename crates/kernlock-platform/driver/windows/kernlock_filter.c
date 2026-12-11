@@ -46,6 +46,16 @@
 
 #pragma prefast(disable:__WARNING_ENCODE_MEMBER_FUNCTION_POINTER, "Not valid for kernel mode drivers")
 
+/* Token group attribute bits (winnt.h values). fltKernel.h does not
+ * pull in the header that declares them in kernel mode, so define
+ * them if absent; values are the documented SE_GROUP_* constants. */
+#ifndef SE_GROUP_ENABLED
+#define SE_GROUP_ENABLED 0x00000004L
+#endif
+#ifndef SE_GROUP_USE_FOR_DENY_ONLY
+#define SE_GROUP_USE_FOR_DENY_ONLY 0x00000010L
+#endif
+
 #define KERNLOCK_POOL_TAG 0x4B6C4B4B /* 'KlkK' */
 #define KERNLOCK_MAX_IMAGE_PATH_CHARS 1024
 #define KERNLOCK_MAX_REGISTRY_PATH_CHARS 512
