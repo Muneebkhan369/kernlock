@@ -14,4 +14,13 @@
   <!-- Override post-build packaging verification targets that require missing x86 tools in x64 WDK NuGet package -->
   <Target Name="InfVerif" />
   <Target Name="ApiValidator" />
+
+  <!-- CI diagnostics: surface compiler errors as an Actions annotation
+       (job logs require sign-in; annotations are readable via API).
+       Directory.Build.rsp enables an errors-only file logger. -->
+  <Target Name="KernLockCiDiagnostics" AfterTargets="ClCompile"
+          Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)ci-diagnostics.ps1&quot;"
+          ContinueOnError="true" />
+  </Target>
 </Project>
