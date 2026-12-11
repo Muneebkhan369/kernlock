@@ -50,6 +50,24 @@
 #define KERNLOCK_MAX_IMAGE_PATH_CHARS 1024
 #define KERNLOCK_MAX_REGISTRY_PATH_CHARS 512
 
+/* ExAllocatePool2/POOL_FLAG_* require NTDDI >= Windows 10 2004, but the
+ * project targets base Windows10, where they are not declared (the P14
+ * CI driver build failed on this). Use the documented equivalent
+ * available on every supported target, preserving ExAllocatePool2's
+ * zero-initialisation semantics explicitly. */
+static PVOID
+KernLockAllocateZeroed (
+    _In_ SIZE_T Size
+    )
+{
+    PVOID memory = ExAllocatePoolWithTag(NonPagedPoolNx, Size,
+                                         KERNLOCK_POOL_TAG);
+    if (memory != NULL) {
+        RtlZeroMemory(memory, Size);
+    }
+    return memory;
+}
+
 /* Connection cookies: distinct non-NULL sentinels so a probe can
  * never be mistaken for the production client (or for no cookie). */
 #define KERNLOCK_COOKIE_PROBE ((PVOID)(ULONG_PTR)1)
@@ -238,8 +256,8 @@ KernLockParseSidString (
     identifierAuthority.Value[4] = (UCHAR)(authority >> 8);
     identifierAuthority.Value[5] = (UCHAR)(authority);
 
-    sidLength = RtlLengthRequiredSid(subCount);
-    sid = ExAllocatePool2(POOL_FLAG_NON_PAGED, sidLength, KERNLOCK_POOL_TAG);
+    sidLength = RtlLengthRequiredSid((UCHAR)subCount);
+    sid = KernLockAllocateZeroed(sidLength);
     if (sid == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -299,7 +317,7 @@ KernLockReadConfigValue (
     OBJECT_ATTRIBUTES oa;
     HANDLE keyHandle = NULL;
     PKEY_VALUE_PARTIAL_INFORMATION info = NULL;
-    ULONG infoLength = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 4096;
+    ULONG infoLength = (ULONG)(sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 4096);
     ULONG resultLength = 0;
     NTSTATUS status;
 
@@ -320,7 +338,7 @@ KernLockReadConfigValue (
         return status;
     }
 
-    info = ExAllocatePool2(POOL_FLAG_NON_PAGED, infoLength, KERNLOCK_POOL_TAG);
+    info = KernLockAllocateZeroed(infoLength);
     if (info == NULL) {
         ZwClose(keyHandle);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -343,9 +361,8 @@ KernLockReadConfigValue (
      * Adjust the pointer so the caller can free the base: store the
      * base in the first bytes is fragile, so copy instead. */
     {
-        PVOID copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                     info->DataLength != 0 ? info->DataLength : 1,
-                                     KERNLOCK_POOL_TAG);
+        PVOID copy = KernLockAllocateZeroed(
+            info->DataLength != 0 ? info->DataLength : 1);
         if (copy == NULL) {
             ExFreePoolWithTag(info, KERNLOCK_POOL_TAG);
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -376,19 +393,19 @@ KernLockLoadConfig (
 
     if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
         RegistryPath->Length == 0 ||
-        RegistryPath->Length >= sizeof(g_RegistryPathBuffer)) {
+        (ULONG)RegistryPath->Length >= (ULONG)sizeof(g_RegistryPathBuffer)) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlCopyMemory(g_RegistryPathBuffer, RegistryPath->Buffer, RegistryPath->Length);
     g_RegistryPath.Buffer = g_RegistryPathBuffer;
     g_RegistryPath.Length = RegistryPath->Length;
-    g_RegistryPath.MaximumLength = sizeof(g_RegistryPathBuffer);
+    g_RegistryPath.MaximumLength = (USHORT)sizeof(g_RegistryPathBuffer);
 
     /* StrictMode */
     status = KernLockReadConfigValue(KERNLOCK_REG_STRICT_MODE, &valueType,
                                      &data, &dataLength);
     if (NT_SUCCESS(status)) {
-        if (valueType == REG_DWORD && dataLength == sizeof(ULONG)) {
+        if (valueType == REG_DWORD && dataLength == (ULONG)sizeof(ULONG)) {
             ULONG value;
             RtlCopyMemory(&value, data, sizeof(value));
             if (value == 0 || value == 1) {
@@ -404,7 +421,7 @@ KernLockLoadConfig (
         ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
         data = NULL;
     } else if (status != STATUS_OBJECT_NAME_NOT_FOUND) {
-        DbgPrint("KernLock: cannot read StrictMode (0x%08lx), failing closed\n", status);
+        DbgPrint("KernLock: cannot read StrictMode (0x%08lx), failing closed\n", (ULONG)status);
         g_StrictMode = 1;
     }
 
@@ -413,11 +430,11 @@ KernLockLoadConfig (
                                      &data, &dataLength);
     if (NT_SUCCESS(status)) {
         ULONG chars;
-        if (valueType != REG_SZ || (dataLength % sizeof(WCHAR)) != 0) {
+        if (valueType != REG_SZ || (dataLength % (ULONG)sizeof(WCHAR)) != 0) {
             ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
             return STATUS_INVALID_PARAMETER;
         }
-        chars = dataLength / sizeof(WCHAR);
+        chars = dataLength / (ULONG)sizeof(WCHAR);
         while (chars > 0 && ((PWCHAR)data)[chars - 1] == L'\0') {
             chars--;
         }
@@ -430,7 +447,7 @@ KernLockLoadConfig (
             g_DaemonImagePathBuffer[chars] = L'\0';
             g_DaemonImagePath.Buffer = g_DaemonImagePathBuffer;
             g_DaemonImagePath.Length = (USHORT)(chars * sizeof(WCHAR));
-            g_DaemonImagePath.MaximumLength = sizeof(g_DaemonImagePathBuffer);
+            g_DaemonImagePath.MaximumLength = (USHORT)sizeof(g_DaemonImagePathBuffer);
         }
         ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
         data = NULL;
@@ -443,11 +460,11 @@ KernLockLoadConfig (
                                      &data, &dataLength);
     if (NT_SUCCESS(status)) {
         ULONG chars;
-        if (valueType != REG_SZ || (dataLength % sizeof(WCHAR)) != 0) {
+        if (valueType != REG_SZ || (dataLength % (ULONG)sizeof(WCHAR)) != 0) {
             ExFreePoolWithTag(data, KERNLOCK_POOL_TAG);
             return STATUS_INVALID_PARAMETER;
         }
-        chars = dataLength / sizeof(WCHAR);
+        chars = dataLength / (ULONG)sizeof(WCHAR);
         while (chars > 0 && ((PWCHAR)data)[chars - 1] == L'\0') {
             chars--;
         }
@@ -520,7 +537,7 @@ KernLockApplyStrictMode (
         return STATUS_SUCCESS;
     }
     DbgPrint("KernLock: failed to persist StrictMode=%ld (0x%08lx)\n",
-             StrictMode, status);
+             StrictMode, (ULONG)status);
     if (StrictMode != 0) {
         InterlockedExchange(&g_StrictMode, 1);
     }
@@ -551,16 +568,16 @@ KernLockBuildPortSecurityDescriptor (
     *SecurityDescriptor = NULL;
     *Acl = NULL;
 
-    aclLength = sizeof(ACL) +
+    aclLength = (ULONG)(sizeof(ACL) +
         (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(g_SystemSid)) +
-        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(g_AdminsSid));
+        (sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(g_AdminsSid)));
     if (g_DaemonServiceSid != NULL) {
-        aclLength += sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) +
+        aclLength += (ULONG)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG)) +
                      RtlLengthSid(g_DaemonServiceSid);
     }
     aclLength = (aclLength + 3) & ~3UL;
 
-    acl = ExAllocatePool2(POOL_FLAG_NON_PAGED, aclLength, KERNLOCK_POOL_TAG);
+    acl = KernLockAllocateZeroed(aclLength);
     if (acl == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -582,8 +599,7 @@ KernLockBuildPortSecurityDescriptor (
         return status;
     }
 
-    sd = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SECURITY_DESCRIPTOR),
-                         KERNLOCK_POOL_TAG);
+    sd = KernLockAllocateZeroed(sizeof(SECURITY_DESCRIPTOR));
     if (sd == NULL) {
         ExFreePoolWithTag(acl, KERNLOCK_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -645,8 +661,8 @@ KernLockImagePathMatches (
     _In_ PUNICODE_STRING ImageName
     )
 {
-    ULONG configuredChars = g_DaemonImagePath.Length / sizeof(WCHAR);
-    ULONG imageChars = ImageName->Length / sizeof(WCHAR);
+    ULONG configuredChars = (ULONG)g_DaemonImagePath.Length / (ULONG)sizeof(WCHAR);
+    ULONG imageChars = (ULONG)ImageName->Length / (ULONG)sizeof(WCHAR);
     PCWSTR configured = g_DaemonImagePath.Buffer;
 
     if (configuredChars >= 2 && configured[1] == L':') {
@@ -753,7 +769,7 @@ KernLockPortConnectNotify (
      * g_StrictMode or the production client. Legacy v1 contexts are
      * rejected: an old daemon must not claim the production slot. */
     if (ConnectionContext == NULL ||
-        SizeOfContext != sizeof(KERNLOCK_PORT_CONTEXT)) {
+        SizeOfContext != (ULONG)sizeof(KERNLOCK_PORT_CONTEXT)) {
         return STATUS_INVALID_PARAMETER;
     }
     ctx = (PKERNLOCK_PORT_CONTEXT)ConnectionContext;
@@ -832,7 +848,7 @@ KernLockPortMessageNotify (
         return STATUS_ACCESS_DENIED;
     }
     if (InputBuffer == NULL ||
-        InputBufferSize != sizeof(KERNLOCK_POLICY_UPDATE_MSG)) {
+        InputBufferSize != (ULONG)sizeof(KERNLOCK_POLICY_UPDATE_MSG)) {
         return STATUS_INVALID_PARAMETER;
     }
     msg = (PKERNLOCK_POLICY_UPDATE_MSG)InputBuffer;
@@ -841,7 +857,7 @@ KernLockPortMessageNotify (
         msg->StrictMode > 1 ||
         msg->Reserved != 0 ||
         msg->Sequence == 0 ||
-        msg->Sequence > (unsigned __int64)MAXLONGLONG) {
+        msg->Sequence > 0x7FFFFFFFFFFFFFFFULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -901,7 +917,7 @@ KernLockVerdictAllows (
     _In_ ULONG ReplyLength
     )
 {
-    if (ReplyLength != sizeof(EXECUTION_RESPONSE_MSG) ||
+    if (ReplyLength != (ULONG)sizeof(EXECUTION_RESPONSE_MSG) ||
         Response->Version != KERNLOCK_MESSAGE_PROTOCOL_VERSION ||
         Response->MessageId != Request->Header.MessageId ||
         Response->Sequence != Request->Header.Sequence ||
@@ -941,13 +957,13 @@ KernLockShouldBlockExecution (
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
     EXECUTION_REQUEST_MSG requestMsg;
     EXECUTION_RESPONSE_MSG responseMsg;
-    ULONG replyLength = sizeof(EXECUTION_RESPONSE_MSG);
+    ULONG replyLength = (ULONG)sizeof(EXECUTION_RESPONSE_MSG);
     LARGE_INTEGER timeout;
     LARGE_INTEGER now;
     LONG64 sequence;
 
     if (g_ClientPort == NULL) {
-        return g_StrictMode != 0;
+        return g_StrictMode != 0 ? TRUE : FALSE;
     }
 
     status = FltGetFileNameInformation(Data,
@@ -955,16 +971,16 @@ KernLockShouldBlockExecution (
                                            FLT_FILE_NAME_QUERY_DEFAULT,
                                        &nameInfo);
     if (!NT_SUCCESS(status)) {
-        return g_StrictMode != 0;
+        return g_StrictMode != 0 ? TRUE : FALSE;
     }
     FltParseFileNameInformation(nameInfo);
 
     /* A name that does not fit cannot be scanned by path; never send
      * a truncated/empty path and let the daemon guess. */
     if (nameInfo->Name.Length == 0 ||
-        nameInfo->Name.Length >= sizeof(requestMsg.FilePath)) {
+        (ULONG)nameInfo->Name.Length >= (ULONG)sizeof(requestMsg.FilePath)) {
         FltReleaseFileNameInformation(nameInfo);
-        return g_StrictMode != 0;
+        return g_StrictMode != 0 ? TRUE : FALSE;
     }
 
     RtlZeroMemory(&requestMsg, sizeof(requestMsg));
@@ -1077,7 +1093,7 @@ KernLockShouldBlockExecution (
      * re-hashes within this budget; a timeout denies in Strict. */
     timeout.QuadPart = -5000000; /* 500ms in 100ns units */
     RtlZeroMemory(&responseMsg, sizeof(responseMsg));
-    replyLength = sizeof(EXECUTION_RESPONSE_MSG);
+    replyLength = (ULONG)sizeof(EXECUTION_RESPONSE_MSG);
 
     status = FltSendMessage(g_FilterHandle,
                             &g_ClientPort,
@@ -1092,11 +1108,11 @@ KernLockShouldBlockExecution (
      * timeout and read an unwritten reply. Check STATUS_SUCCESS
      * exactly. */
     if (status == STATUS_SUCCESS) {
-        return !KernLockVerdictAllows(&requestMsg, &responseMsg, replyLength);
+        return KernLockVerdictAllows(&requestMsg, &responseMsg, replyLength) ? FALSE : TRUE;
     }
     /* Timeout or communication error: fail closed in Strict mode,
      * fail open in Protection/Audit mode. */
-    return g_StrictMode != 0;
+    return g_StrictMode != 0 ? TRUE : FALSE;
 }
 
 FLT_PREOP_CALLBACK_STATUS
@@ -1220,7 +1236,7 @@ DriverEntry (
     status = KernLockLoadConfig(RegistryPath);
     if (!NT_SUCCESS(status)) {
         DbgPrint("KernLock: configuration load failed (0x%08lx), not loading\n",
-                 status);
+                 (ULONG)status);
         ExFreePool(g_SystemSid);
         g_SystemSid = NULL;
         ExFreePool(g_AdminsSid);
