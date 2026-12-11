@@ -12,7 +12,7 @@ Restart=always
 RestartSec=5s
 
 # Linux kernel capabilities required for fanotify pre-execution blocking & process telemetry
-AmbientCapabilities=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN
 
 # System hardening
@@ -20,7 +20,11 @@ LimitNOFILE=65536
 KillMode=mixed
 TimeoutStopSec=30s
 NoNewPrivileges=false
-ProtectSystem=full
+# NOTE: no ProtectSystem=/PrivateMounts: fanotify marks placed in a
+# private mount namespace do not cover host-namespace processes
+# (proven by P15 installed-system CI: daemon reported 7 mounts marked
+# while host exec of the EICAR fixture was not blocked).
+PrivateMounts=false
 PrivateTmp=false
 StandardOutput=journal
 StandardError=journal
