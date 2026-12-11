@@ -12,10 +12,15 @@ try {
         Where-Object { $_.FullName -match 'Include' } | Select-Object -First 1
     $shared = Join-Path (Split-Path $km.FullName -Parent) 'shared'
     $src = Join-Path $PSScriptRoot 'kernlock_filter.c'
-    $out = & $cl /c /nologo /W4 /WX /kernel /D_AMD64_ /DAMD64 /D_WIN64 `
+    $raw = & $cl /c /nologo /W4 /WX /kernel /D_AMD64_ /DAMD64 /D_WIN64 `
         /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 `
-        "/I$($km.FullName)" "/I$shared" "/I$PSScriptRoot" `
+        "/external:I$($km.FullName)" "/external:I$shared" /external:W0 `
+        "/I$PSScriptRoot" `
         "/Fo$env:TEMP\kernlock_probe.obj" $src 2>&1 | Out-String
+    # Keep only diagnostics in our own source/header.
+    $lines = $raw -split "`n" | Where-Object { $_ -match 'kernlock_filter\.(c|h)' }
+    $out = ($lines -join "`n")
+    if (-not $out) { $out = "(no kernlock_filter diagnostics; raw tail:) " + $raw.Substring([Math]::Max(0, $raw.Length - 1500)) }
     if ($out.Length -gt 3000) { $out = $out.Substring(0, 3000) }
     $out = $out.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
     Write-Host "::error title=cl.exe probe (km=$($km.FullName))::$out"
