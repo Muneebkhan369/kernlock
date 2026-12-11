@@ -43,6 +43,15 @@ impl KernLockEngine {
         let vault_dir = base.join("quarantine");
 
         let storage = Storage::open(db_path)?;
+        // P14: scans left Running/Queued by a previous process are
+        // interrupted, never left appearing active after restart.
+        match storage.reconcile_stale_scans() {
+            Ok(0) => {}
+            Ok(n) => warn!(
+                "Reconciled {n} stale scan job(s) from previous daemon run as Failed/interrupted"
+            ),
+            Err(e) => warn!("Stale scan reconciliation failed: {e}"),
+        }
         let quarantine = QuarantineManager::new(vault_dir, storage.clone())?;
         let recovery_report = quarantine.recover_on_startup()?;
         if !recovery_report.is_empty() {

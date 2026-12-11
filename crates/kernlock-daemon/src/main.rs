@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use kernlock_daemon::{api, auth, engine::KernLockEngine};
+use kernlock_daemon::{api, auth, engine::KernLockEngine, log_rotation::RotatingLogWriter};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::info;
@@ -80,17 +80,30 @@ enum QuarantineAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(kernlock_core::paths::default_data_dir);
+    // Bounded rotating log file (5 MiB x 5) plus stdout/journal.
+    let log_writer = RotatingLogWriter::open(&data_dir.join("kernlock.log"), 5 * 1024 * 1024, 5)
+        .unwrap_or_else(|_| {
+            // Fall back to a temp-dir log rather than failing daemon startup
+            // on a diagnostic file; protection paths still fail loudly.
+            RotatingLogWriter::open(
+                &std::env::temp_dir().join("kernlock.log"),
+                5 * 1024 * 1024,
+                5,
+            )
+            .expect("open fallback log")
+        });
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "kernlock=info,tower_http=warn".into()),
         )
+        .with_writer(log_writer)
         .init();
-
-    let cli = Cli::parse();
-    let data_dir = cli
-        .data_dir
-        .unwrap_or_else(kernlock_core::paths::default_data_dir);
     let engine = KernLockEngine::init(&data_dir)?;
 
     match cli.command {
@@ -110,7 +123,14 @@ async fn main() -> Result<()> {
                 data_dir.display()
             );
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, app).await?;
+            // Graceful shutdown on SIGINT/SIGTERM (systemd stop): axum
+            // drains in-flight requests; process exit then stops watcher /
+            // monitor threads. Stale Running scans are reconciled on the
+            // next startup (engine init), never left appearing active.
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+            info!("KernLock daemon shut down gracefully");
         }
         Commands::Status => {
             let caps = engine.capabilities();
@@ -222,4 +242,25 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

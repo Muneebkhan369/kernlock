@@ -17,7 +17,11 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ
 
 # System hardening
 LimitNOFILE=65536
-KillMode=process
+KillMode=mixed
+TimeoutStopSec=30s
+NoNewPrivileges=false
+ProtectSystem=full
+PrivateTmp=false
 StandardOutput=journal
 StandardError=journal
 
