@@ -429,3 +429,274 @@ fn test_privileged_linux_fanotify_execution_blocking() {
         );
     }
 }
+
+/// Privileged multi-mount acceptance: production whole-system init
+/// (`FanotifyPermissionMonitor::init`, not single-target), exec
+/// blocking on a second (tmpfs) mount present at startup, and on a
+/// mount added *after* startup (hot-plug simulation via a new tmpfs
+/// mount picked up by mountinfo watching), plus coverage-tracking
+/// removal on unmount.
+///
+/// Evidence labelling: this is kernel-runtime evidence only when it
+/// actually runs privileged. Under `KERNLOCK_REQUIRE_PRIVILEGED=1`
+/// (CI privileged job) any inability to mount tmpfs or mark mounts is
+/// a loud failure, never a silent pass. Without privileges and
+/// without the env var it skips and proves nothing.
+#[test]
+fn test_privileged_linux_fanotify_multi_mount_hotplug() {
+    #[cfg(target_os = "linux")]
+    {
+        use kernlock_platform::fanotify::FanotifyMonitorHealth;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let require = std::env::var("KERNLOCK_REQUIRE_PRIVILEGED").is_ok();
+        let probe = FanotifyPermissionMonitor::probe_support();
+        if !probe.exec_blocking_available {
+            if require {
+                panic!(
+                    "MANDATORY PRIVILEGED MULTI-MOUNT TEST FAILED: CAP_SYS_ADMIN/root required but unavailable: {}",
+                    probe.details
+                );
+            }
+            println!(
+                "[SKIPPED] privileged multi-mount test: root / CAP_SYS_ADMIN required ({})",
+                probe.details
+            );
+            return;
+        }
+
+        struct MountGuard(Vec<std::path::PathBuf>);
+        impl MountGuard {
+            fn mount_tmpfs(&mut self, dir: &std::path::Path) -> Result<(), String> {
+                let status = std::process::Command::new("mount")
+                    .args(["-t", "tmpfs", "-o", "size=16M,mode=755", "tmpfs"])
+                    .arg(dir)
+                    .status()
+                    .map_err(|e| format!("spawn mount: {e}"))?;
+                if status.success() {
+                    self.0.push(dir.to_path_buf());
+                    Ok(())
+                } else {
+                    Err(format!("mount tmpfs on {} failed: {status}", dir.display()))
+                }
+            }
+            fn umount(&mut self, dir: &std::path::Path) {
+                let _ = std::process::Command::new("umount").arg(dir).status();
+                self.0.retain(|p| p != dir);
+            }
+        }
+        impl Drop for MountGuard {
+            fn drop(&mut self) {
+                for dir in self.0.iter().rev() {
+                    let _ = std::process::Command::new("umount").arg(dir).status();
+                }
+            }
+        }
+
+        fn write_script(path: &std::path::Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fn run_with_timeout(path: &std::path::Path) -> std::io::Result<std::process::ExitStatus> {
+            let path = path.to_path_buf();
+            let thread_path = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(std::process::Command::new(&thread_path).status());
+            });
+            rx.recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "execution of {} timed out (possible fanotify deadlock)",
+                        path.display()
+                    )
+                })
+        }
+        fn assert_blocked(path: &std::path::Path, label: &str) {
+            let res = run_with_timeout(path);
+            assert!(
+                res.is_err(),
+                "{label}: kernel must deny execution via FAN_DENY, got {res:?}"
+            );
+            assert_eq!(
+                res.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{label}: expected EPERM from fanotify FAN_DENY"
+            );
+        }
+        fn assert_runs(path: &std::path::Path, label: &str) {
+            let res = run_with_timeout(path);
+            assert!(
+                res.as_ref().map(|s| s.success()).unwrap_or(false),
+                "{label}: benign script must run, got {res:?}"
+            );
+        }
+        fn wait_monitored(
+            monitor: &FanotifyPermissionMonitor,
+            mountpoint: &std::path::Path,
+            want_present: bool,
+            label: &str,
+        ) {
+            let needle = mountpoint.to_string_lossy().to_string();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let present = monitor
+                    .monitored_mounts()
+                    .iter()
+                    .any(|m| m.starts_with(&needle));
+                if present == want_present {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: mount {needle} monitored={present}, want {want_present}; monitored={:?} unmonitored={:?} health={:?} reason={:?}",
+                    monitor.monitored_mounts(),
+                    monitor.unmonitored_mounts(),
+                    monitor.health(),
+                    monitor.health_reason()
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        fn assert_health_consistent(monitor: &FanotifyPermissionMonitor, label: &str) {
+            if monitor.unmonitored_mounts().is_empty() {
+                assert_eq!(
+                    monitor.health(),
+                    FanotifyMonitorHealth::Running,
+                    "{label}: full coverage must report Running"
+                );
+            } else {
+                assert_eq!(
+                    monitor.health(),
+                    FanotifyMonitorHealth::Degraded,
+                    "{label}: unmarked selected mounts must report Degraded, never Running; unmonitored={:?}",
+                    monitor.unmonitored_mounts()
+                );
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let mnt_a = tmp.path().join("mnt_a");
+        let mnt_b = tmp.path().join("mnt_b");
+        for dir in [&vault_dir, &mnt_a, &mnt_b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut guard = MountGuard(Vec::new());
+        if let Err(e) = guard.mount_tmpfs(&mnt_a) {
+            if require {
+                panic!(
+                    "MANDATORY PRIVILEGED MULTI-MOUNT TEST FAILED: cannot create tmpfs mount for multi-mount verification: {e}"
+                );
+            }
+            println!("[SKIPPED] privileged multi-mount test: {e}");
+            return;
+        }
+
+        // Production whole-system init (marks every selected mount).
+        let monitor = match FanotifyPermissionMonitor::init() {
+            Ok(m) => m,
+            Err(e) => {
+                if require {
+                    panic!("MANDATORY PRIVILEGED MULTI-MOUNT TEST FAILED: production init() failed: {e}");
+                }
+                println!("[SKIPPED] production init() failed: {e}");
+                return;
+            }
+        };
+        wait_monitored(&monitor, &mnt_a, true, "second mount at startup");
+        println!(
+            "[EVIDENCE] production init marked second tmpfs mount {} (monitored={} unmonitored={:?})",
+            mnt_a.display(),
+            monitor.monitored_mounts().len(),
+            monitor.unmonitored_mounts()
+        );
+
+        let rules = Arc::new(RuleEngine::builtin());
+        let policy = Arc::new(PolicyConfig {
+            mode: SecurityMode::Protection,
+            ..Default::default()
+        });
+        let get_policy = {
+            let p = policy.clone();
+            Arc::new(move || (*p).clone())
+        };
+        let blocked_count = Arc::new(AtomicUsize::new(0));
+        let bc = blocked_count.clone();
+        monitor.start(vault_dir.clone(), get_policy, rules, move |_e, _a| {
+            bc.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_health_consistent(&monitor, "after start");
+
+        // Exec blocking on the second mount present at startup.
+        let clean_a = mnt_a.join("clean.sh");
+        let evil_a = mnt_a.join("malicious.sh");
+        write_script(&clean_a, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &evil_a,
+            "#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\nexit 0\n",
+        );
+        assert_runs(&clean_a, "second mount benign");
+        assert_blocked(&evil_a, "second mount malicious");
+        println!(
+            "[EVIDENCE] exec blocking verified on second mount {}",
+            mnt_a.display()
+        );
+
+        // Hot-plug: mount added after startup must be marked via
+        // mountinfo watching without a monitor restart.
+        if let Err(e) = guard.mount_tmpfs(&mnt_b) {
+            monitor.stop();
+            if require {
+                panic!(
+                    "MANDATORY PRIVILEGED MULTI-MOUNT TEST FAILED: cannot create hot-plug tmpfs mount: {e}"
+                );
+            }
+            println!("[SKIPPED] hot-plug mount failed: {e}");
+            return;
+        }
+        wait_monitored(&monitor, &mnt_b, true, "hot-plugged mount");
+        assert_health_consistent(&monitor, "after hot-plug");
+        println!(
+            "[EVIDENCE] hot-plugged mount {} marked after startup without restart",
+            mnt_b.display()
+        );
+
+        let clean_b = mnt_b.join("clean.sh");
+        let evil_b = mnt_b.join("malicious.sh");
+        write_script(&clean_b, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &evil_b,
+            "#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\nexit 0\n",
+        );
+        assert_runs(&clean_b, "hot-plugged mount benign");
+        assert_blocked(&evil_b, "hot-plugged mount malicious");
+        assert!(
+            blocked_count.load(Ordering::SeqCst) >= 2,
+            "threat callback must fire for both blocked executions"
+        );
+        println!(
+            "[EVIDENCE] exec blocking verified on hot-plugged mount {}",
+            mnt_b.display()
+        );
+
+        // Unmount: coverage tracking must drop the mount.
+        guard.umount(&mnt_b);
+        wait_monitored(&monitor, &mnt_b, false, "unmounted mount untracked");
+        assert_health_consistent(&monitor, "after unmount");
+        println!(
+            "[EVIDENCE] unmounted mount {} removed from coverage tracking",
+            mnt_b.display()
+        );
+
+        monitor.stop();
+        assert_eq!(monitor.health(), FanotifyMonitorHealth::Stopped);
+        assert!(!monitor.is_running());
+        guard.umount(&mnt_a);
+        println!(
+            "[PASSED] privileged multi-mount test: production init, second-mount and hot-plug exec blocking, unmount tracking, graceful stop verified in kernel"
+        );
+    }
+}
