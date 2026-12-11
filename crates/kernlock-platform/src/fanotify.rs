@@ -2001,9 +2001,14 @@ impl FanotifyPermissionMonitor {
         // POLLPRI wakes us on mount changes; the periodic reconcile
         // below bounds staleness if a wakeup is missed.
         let mountinfo_fd: i32 = if whole_system {
-            let c_path = std::ffi::CString::new("/proc/self/mountinfo")
-                .unwrap_or_else(|_| std::ffi::CString::new("/proc/mounts").expect("static path"));
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            // Static path with no interior NUL; on the impossible
+            // error, fall back to periodic reconcile only (fd -1).
+            let fd = match std::ffi::CString::new("/proc/self/mountinfo") {
+                Ok(c_path) => unsafe {
+                    libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+                },
+                Err(_) => -1,
+            };
             if fd < 0 {
                 warn!(
                     "cannot open /proc/self/mountinfo for watching ({}); falling back to periodic mount reconcile",
