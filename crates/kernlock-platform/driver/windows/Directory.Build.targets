@@ -23,4 +23,10 @@
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)ci-probe.ps1&quot;"
           ContinueOnError="true" />
   </Target>
+
+  <Target Name="KernLockCiDiagnosticsAfterBuild" AfterTargets="Build"
+          Condition="'$(GITHUB_ACTIONS)' == 'true'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)ci-diagnostics.ps1&quot;"
+          ContinueOnError="true" />
+  </Target>
 </Project>
