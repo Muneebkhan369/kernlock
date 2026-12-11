@@ -113,7 +113,7 @@ run_privileged_suite() {
 installed_cleanup() {
     rc=$?
     if [ $rc -ne 0 ]; then
-        echo "::error title=installed-system phase failed::exit $rc; journal: $($SUDO journalctl -u kernlock.service -n 20 --no-pager 2>/dev/null | tail -n 20 | tr '\n' ' ')"
+        echo "::error title=installed-system phase failed::exit $rc last_cmd=${KERNLOCK_LAST_CMD:-unknown}; journal: $($SUDO journalctl -u kernlock.service -n 20 --no-pager 2>/dev/null | tail -n 20 | tr '\n' ' ')"
     fi
     $SUDO systemctl stop kernlock.service 2>/dev/null || true
     $SUDO dpkg --purge kernlock >/dev/null 2>&1 || true
@@ -125,6 +125,7 @@ run_installed_system_phase() {
     [ -n "$DEB" ] || { echo "ERROR: .deb not found" >&2; exit 1; }
     dpkg-deb -I "$DEB" | grep -q "Depends:" || { echo "ERROR: control lacks Depends" >&2; exit 1; }
     trap installed_cleanup EXIT
+    trap 'KERNLOCK_LAST_CMD=$BASH_COMMAND' DEBUG
     echo "==> Installing $DEB"
     $SUDO dpkg -i "$DEB"
     $SUDO systemctl is-enabled kernlock.service
@@ -181,7 +182,7 @@ PYEOF
     [ -d /var/lib/kernlock ] || { echo "ERROR: state dir should survive remove" >&2; exit 1; }
     $SUDO dpkg --purge kernlock
     [ ! -e /var/lib/kernlock ] || { echo "ERROR: state dir remains after purge" >&2; exit 1; }
-    trap - EXIT
+    trap - EXIT DEBUG
     echo "==> P15 installed-system phase passed"
 }
 
