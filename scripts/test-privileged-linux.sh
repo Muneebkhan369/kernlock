@@ -161,8 +161,11 @@ pathlib.Path("/var/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\
 subprocess.run(["chmod","+x","/var/tmp/kernlock-benign.sh","/var/tmp/kernlock-evil.sh"], check=True)
 out = subprocess.run(["/var/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
 assert "benign-ok" in out.stdout, f"benign blocked: {out}"
-out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
-assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
+try:
+    out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
+    assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
+except PermissionError:
+    pass  # fanotify FAN_DENY surfaces as EPERM on exec: blocked
 print("[EVIDENCE] installed daemon Protection blocking verified (benign allowed, EICAR denied)")
 PYEOF
     echo "==> Restart + kill -9 recovery"
