@@ -153,7 +153,9 @@ if label == "fresh":
     call("PUT", "/api/policy", pol)
     time.sleep(2)
     status = call("GET", "/api/status"); ph = status.get("provider_health", {})
-assert "/" in (ph.get("monitored_mounts") or []), f"root mount not monitored: {ph}"
+monitored = ph.get("monitored_mounts") or []
+# Entries are describe() format: "<mountpoint> (<fstype>)".
+assert any(m == "/" or m.startswith("/ (") for m in monitored), f"root mount not monitored: {ph}"
 if ph.get("unmonitored_mounts"):
     assert status["protection_state"].lower() not in ("active", "protected"), \
         f"reported {status['protection_state']} with unmonitored mounts {ph['unmonitored_mounts']}"
