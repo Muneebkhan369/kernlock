@@ -36,15 +36,14 @@ NoNewPrivileges=false
 PrivateMounts=false
 PrivateTmp=false
 # Hardening that does NOT create a mount namespace (directives such as
-# ProtectSystem/ProtectHome/PrivateTmp/PrivateDevices/ReadWritePaths
-# would re-blind fanotify to host executions and are forbidden here;
+# ProtectSystem/ProtectHome/PrivateTmp/PrivateDevices/ReadWritePaths/
+# ProtectKernelTunables/ProtectControlGroups would re-blind fanotify
+# to host executions and are forbidden here;
 # the installed-system CI test asserts host-namespace enforcement).
 # NoNewPrivileges stays false: the daemon is root and must retain its
 # ambient capability set across exec; confinement is the bounding set.
-ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
-ProtectControlGroups=true
 ProtectHostname=true
 ProtectClock=true
 LockPersonality=true

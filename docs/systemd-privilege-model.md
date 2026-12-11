@@ -16,7 +16,10 @@ directive that creates a mount namespace may be added without
 re-proving host enforcement in the privileged installed-system test.
 Forbidden until so proven: `ProtectSystem=`, `ProtectHome=`,
 `PrivateTmp=`, `PrivateDevices=`, `ReadWritePaths=`/`ReadOnlyPaths=`/
-`InaccessiblePaths=` (bind mounts), `DynamicUser=`, `RootDirectory=`.
+`InaccessiblePaths=` (bind mounts), `DynamicUser=`, `RootDirectory=`,
+and the less obvious `ProtectKernelTunables=`/`ProtectControlGroups=`,
+which also imply a mount namespace (the final-review CI run caught
+this via the namespace assertion).
 The acceptance test asserts the daemon's `/proc/<MainPID>/ns/mnt`
 equals the host namespace and that a blocked fixture is denied with
 KernLock journal/API evidence.
@@ -39,8 +42,7 @@ capabilities. Ambient = bounding set so the set survives exec exactly.
 
 ## Hardening applied (no mount namespace)
 
-`ProtectKernelTunables/Modules/Logs`, `ProtectControlGroups`,
-`ProtectHostname`, `ProtectClock`, `LockPersonality`,
+`ProtectKernelModules/Logs`, `ProtectHostname`, `ProtectClock`, `LockPersonality`,
 `RestrictRealtime`, `RestrictSUIDSGID`, `MemoryDenyWriteExecute`,
 `SystemCallArchitectures=native`,
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` (loopback API),

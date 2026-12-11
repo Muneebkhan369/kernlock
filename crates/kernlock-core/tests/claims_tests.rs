@@ -44,10 +44,18 @@ fn user_facing_claims_are_honest() {
     assert!(deb.contains("Not a complete"), "deb description");
     // systemd: no private mount namespace, no CAP_SYS_PTRACE.
     assert!(unit.contains("PrivateMounts=false"), "host mount namespace");
-    assert!(
-        !unit.lines().any(|l| l.starts_with("ProtectSystem=")),
-        "ProtectSystem re-blinds fanotify"
-    );
+    for directive in [
+        "ProtectSystem=",
+        "ProtectKernelTunables=",
+        "ProtectControlGroups=",
+        "PrivateTmp=true",
+        "PrivateDevices=true",
+    ] {
+        assert!(
+            !unit.lines().any(|l| l.starts_with(directive)),
+            "{directive} implies a mount namespace and re-blinds fanotify"
+        );
+    }
     for line in unit.lines() {
         if line.starts_with("AmbientCapabilities=") || line.starts_with("CapabilityBoundingSet=") {
             assert!(
