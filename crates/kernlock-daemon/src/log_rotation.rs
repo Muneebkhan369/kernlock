@@ -71,7 +71,7 @@ impl Write for RotatingLogWriter {
         let mut inner = self
             .inner
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "log lock poisoned"))?;
+            .map_err(|_| io::Error::other("log lock poisoned"))?;
         if inner.written > 0 && inner.written + buf.len() as u64 > inner.max_bytes {
             Self::rotate(&mut inner)?;
         }
@@ -83,7 +83,7 @@ impl Write for RotatingLogWriter {
         let mut inner = self
             .inner
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "log lock poisoned"))?;
+            .map_err(|_| io::Error::other("log lock poisoned"))?;
         inner.file.flush()
     }
 }
