@@ -111,14 +111,26 @@ cat <<'EOF' > "${PKG_DIR}/DEBIAN/prerm"
 #!/bin/sh
 set -e
 
-# Stop/disable only on remove/deconfigure, NOT on upgrade (postinst
-# restarts; stopping+disabling mid-upgrade left protection off if the
-# upgrade then failed).
-case "$1" in remove|deconfigure) ;; *) exit 0 ;; esac
-if [ -d /run/systemd/system ]; then
-    systemctl stop kernlock.service || true
-    systemctl disable kernlock.service || true
-fi
+# On upgrade, stop (but do not disable) the daemon before unpack:
+# a Protection-mode daemon fanotify-blocks dpkg writing its own new
+# binary (kernlock.dpkg-new matches signatures in the binary), which
+# made every upgrade fail. Policy mode persists in the state DB and
+# postinst restarts the service, restoring enforcement. The tradeoff
+# is a protection gap during the upgrade window itself.
+# On remove/deconfigure, stop and disable.
+case "$1" in
+    upgrade)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop kernlock.service || true
+        fi
+        ;;
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop kernlock.service || true
+            systemctl disable kernlock.service || true
+        fi
+        ;;
+esac
 
 exit 0
 EOF

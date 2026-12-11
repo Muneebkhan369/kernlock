@@ -209,7 +209,7 @@ run_installed_system_phase() {
     echo api-fresh > /tmp/kernlock-stage
     assert_api_blocking fresh
     echo upgrade > /tmp/kernlock-stage
-    echo "==> Upgrade (reinstall same .deb): prerm upgrade must not stop/disable"
+    echo "==> Upgrade (reinstall same .deb): prerm stops daemon, postinst restarts, mode retained"
     $SUDO dpkg -i "$DEB"
     $SUDO systemctl is-enabled kernlock.service >/dev/null
     $SUDO systemctl is-active kernlock.service >/dev/null
