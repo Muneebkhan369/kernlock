@@ -120,7 +120,7 @@ installed_cleanup() {
     $SUDO systemctl stop kernlock.service 2>/dev/null || true
     $SUDO systemctl unmask kernlock.service 2>/dev/null || true
     $SUDO dpkg --purge kernlock >/dev/null 2>&1 || true
-    $SUDO rm -f /var/tmp/kernlock-benign.sh /var/tmp/kernlock-evil.sh 2>/dev/null || true
+    $SUDO rm -f /var/tmp/kernlock-benign*.sh /var/tmp/kernlock-evil*.sh 2>/dev/null || true
 }
 # assert_api_blocking <label>: benign allowed, EICAR fixture denied
 # with permission error, denial attributable to KernLock via API
@@ -159,14 +159,14 @@ assert any(m == "/" or m.startswith("/ (") for m in monitored), f"root mount not
 if ph.get("unmonitored_mounts"):
     assert status["protection_state"].lower() not in ("active", "protected"), \
         f"reported {status['protection_state']} with unmonitored mounts {ph['unmonitored_mounts']}"
-pathlib.Path("/var/tmp/kernlock-benign.sh").write_text("#!/bin/sh\necho benign-ok\n")
-pathlib.Path("/var/tmp/kernlock-evil.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
-subprocess.run(["chmod","+x","/var/tmp/kernlock-benign.sh","/var/tmp/kernlock-evil.sh"], check=True)
-out = subprocess.run(["/var/tmp/kernlock-benign.sh"], capture_output=True, text=True, timeout=30)
+pathlib.Path(f"/var/tmp/kernlock-benign-{label}.sh").write_text("#!/bin/sh\necho benign-ok\n")
+pathlib.Path(f"/var/tmp/kernlock-evil-{label}.sh").write_text("#!/bin/sh\n# X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\necho evil-ran\n")
+subprocess.run(["chmod","+x",f"/var/tmp/kernlock-benign-{label}.sh",f"/var/tmp/kernlock-evil-{label}.sh"], check=True)
+out = subprocess.run([f"/var/tmp/kernlock-benign-{label}.sh"], capture_output=True, text=True, timeout=30)
 assert "benign-ok" in out.stdout, f"benign blocked: {out}"
 denied = False
 try:
-    out = subprocess.run(["/var/tmp/kernlock-evil.sh"], capture_output=True, text=True, timeout=30)
+    out = subprocess.run([f"/var/tmp/kernlock-evil-{label}.sh"], capture_output=True, text=True, timeout=30)
     assert "evil-ran" not in out.stdout, "EICAR fixture executed under installed Protection daemon"
     denied = out.returncode != 0
 except PermissionError:
