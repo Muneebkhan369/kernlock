@@ -1099,7 +1099,13 @@ impl MinifilterClient {
                 // Active security violations (TOCTOU/reparse) fail closed in all modes.
                 // Strict mode fails closed on all errors (unreadable files, scanner faults, unverified identity).
                 // Protection mode fails open on benign scanner/unreadable errors only.
-                if e.contains("TOCTOU") || policy.mode == SecurityMode::Strict {
+                if policy.mode == SecurityMode::Audit && !e.contains("TOCTOU") {
+                    reply(
+                        ExecutionVerdict::Audit,
+                        STATUS_SUCCESS,
+                        "Audit: scan error observed, execution allowed",
+                    )
+                } else if e.contains("TOCTOU") || policy.mode == SecurityMode::Strict {
                     reply(
                         ExecutionVerdict::Block,
                         STATUS_ACCESS_DENIED,

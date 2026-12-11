@@ -116,7 +116,7 @@ installed_cleanup() {
 }
 run_installed_system_phase() {
     echo "==> P15 installed-system phase: building .deb"
-    ./scripts/package-deb.sh >/tmp/kernlock-deb-build.log 2>&1 || { tail -n 40 /tmp/kernlock-deb-build.log; emit_failure_annotation "deb build" "$(tail -n 40 /tmp/kernlock-deb-build.log)"; exit 1; }
+    bash ./scripts/package-deb.sh >/tmp/kernlock-deb-build.log 2>&1 || { tail -n 40 /tmp/kernlock-deb-build.log; emit_failure_annotation "deb build" "$(tail -n 40 /tmp/kernlock-deb-build.log)"; exit 1; }
     DEB=$(ls target/debian/kernlock_*.deb | head -n 1)
     [ -n "$DEB" ] || { echo "ERROR: .deb not found" >&2; exit 1; }
     dpkg-deb -I "$DEB" | grep -q "Depends:" || { echo "ERROR: control lacks Depends" >&2; exit 1; }
