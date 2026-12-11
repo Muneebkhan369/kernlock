@@ -82,3 +82,33 @@ load/auth/Strict-persistence and macOS activation/ES enforcement need a
 disposable Windows VM and an entitled Mac respectively. See
 `docs/threat-model.md`, `docs/troubleshooting.md`,
 `docs/permissions-and-limitations.md`.
+
+## P15 final review (merge readiness)
+
+Local ancestry re-verified: merge-base of every branch with `main` is
+`c33c81e`; P13 is 7 commits ahead, P14 32 (=7+25), P15 46 (=32+14)
+before final-review commits; merge-base(P13,P14)=P13 HEAD and
+merge-base(P14,P15)=P14 HEAD locally, matching the remote stacked PRs.
+Nothing was merged, rebased, force-pushed, or closed.
+
+Final-review changes on `p15-deployment-validation`:
+
+- systemd: `CAP_SYS_PTRACE` removed (no ptrace use; telemetry degrades
+  gracefully), non-mount-namespace hardening added. Full analysis in
+  `docs/systemd-privilege-model.md`. Private mount isolation must not
+  return without installed-system proof of host enforcement.
+- Installed-system acceptance strengthened: daemon mount namespace must
+  equal PID 1's, CapEff asserts `CAP_SYS_ADMIN` present /
+  `CAP_SYS_PTRACE` absent, provider-health mount coverage via API
+  (never Active with unmonitored mounts), blocked fixture must be
+  permission-denied with KernLock threat-history + journal attribution,
+  upgrade reinstall, kill-9 must yield a new MainPID and restored
+  blocking, stopped daemon must not answer as Active, masked unit is
+  respected on install (postinst no longer fails/starts a masked unit),
+  cleanup trap unmasks/purges/removes fixtures even on failure.
+  Reboot, early-boot, real USB, and genuine older-release upgrade are
+  still **not** verified (no VM) and are not claimed.
+- Product claims corrected in README, desktop About tab, and `.deb`
+  description (early-stage, not a complete antivirus, Windows/macOS
+  build-only, YARA not implemented), guarded by
+  `crates/kernlock-core/tests/claims_tests.rs` in workspace tests.

@@ -2,7 +2,17 @@
 
 **Detect. Block. Explain.**
 
-Open-source cross-platform endpoint security and real-time threat protection built with Rust, SQLite, React, TypeScript, and Tauri 2.
+Open-source, early-stage, Linux-first endpoint security built with Rust, SQLite, React, TypeScript, and Tauri 2.
+
+> **Status: NOT production-ready, and not a complete antivirus.**
+> Linux fanotify execution blocking (including multi-mount/hot-plug and
+> the installed `.deb`/systemd daemon) is CI-runtime-verified for the
+> exercised scenarios. The Windows Minifilter driver and macOS Endpoint
+> Security extension are implemented and build-verified only — native
+> runtime is blocked on Microsoft WHQL/attestation signing plus an
+> assigned altitude (Windows) and Apple Endpoint Security entitlement
+> plus Team ID signing (macOS). YARA is **not implemented**. See
+> [docs/p15-deployment-validation.md](docs/p15-deployment-validation.md).
 
 ---
 
@@ -14,7 +24,7 @@ Open-source cross-platform endpoint security and real-time threat protection bui
 - **Linux Process & Persistence Monitoring**: Inspects `/proc` for running processes, deleted-binary execution, `/tmp` staging, `systemd` services, `cron` jobs, XDG autostart entries, `/etc/ld.so.preload`, and shell profiles. (Windows and macOS explicitly report `Unsupported` until native integrations are built.)
 - **Failure-Safe Reversible Quarantine Vault**: Rejects symlinks (`O_NOFOLLOW`) and vault-internal paths, strips execute bits (`0600`), records SHA-256 and original permissions in SQLite, and rolls back file moves if permission or database steps fail.
 - **Authenticated Loopback API**: Binds strictly to `127.0.0.1`, validates `Host` and `Origin` headers, and protects `/api/*` endpoints (except `/api/health`) with a per-installation `0600` Bearer token (`auth.token`).
-- **Honest Capability Reporting**: Separates post-write automatic quarantine from kernel pre-execution blocking (`fanotify` / WDAC / Endpoint Security), which is reported as unavailable until implemented.
+- **Honest Capability Reporting**: Provider-specific health (Linux mount coverage/fanotify, Windows driver connection/Strict state, macOS activation/heartbeat) is reported from real state; a running daemon or compiled binary alone never shows Protected. Windows/macOS native enforcement is build-verified only (see status above).
 - **Security Reports & Policies**: Configurable watch paths, path/hash/process exclusions, and JSON/Markdown security report export.
 
 ---
