@@ -19,7 +19,7 @@
        (job logs require sign-in; annotations are readable via API).
        Directory.Build.rsp enables an errors-only file logger. -->
   <Target Name="KernLockCiDiagnostics" BeforeTargets="ClCompile"
-          Condition="'$(GITHUB_ACTIONS)' == 'true'">
+          Condition="'$(GITHUB_ACTIONS)' == 'true' and '$(KERNLOCK_CI_PROBE)' != '1'">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)ci-probe.ps1&quot;"
           ContinueOnError="true" />
   </Target>
