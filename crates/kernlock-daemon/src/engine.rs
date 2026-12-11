@@ -83,7 +83,12 @@ impl KernLockEngine {
         match storage.load_threat_bundle() {
             Ok(Some(persisted_bundle)) => {
                 let mut is_valid = false;
-                let current_trusted = trusted_keys.read().unwrap();
+                // Recover a poisoned lock instead of panicking at startup:
+                // a poisoned RwLock only means a previous holder panicked;
+                // the stored trusted-key set is still readable and safe to use.
+                let current_trusted = trusted_keys
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for trusted in current_trusted.iter() {
                     if persisted_bundle.verify_with_hex_key(trusted).is_ok() {
                         is_valid = true;
@@ -718,18 +723,16 @@ impl KernLockEngine {
                                         // send {"action":"heartbeat"} and
                                         // fabricate Active/enforcing. The pid
                                         // must also be a live process.
-                                        let client = match val
-                                            .get("client")
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            Some(c) => c,
-                                            None => {
-                                                warn!(
+                                        let client =
+                                            match val.get("client").and_then(|v| v.as_str()) {
+                                                Some(c) => c,
+                                                None => {
+                                                    warn!(
                                                     "Rejected heartbeat with missing client field"
                                                 );
-                                                continue;
-                                            }
-                                        };
+                                                    continue;
+                                                }
+                                            };
                                         let pid = match val.get("pid").and_then(|v| v.as_i64()) {
                                             Some(p) if p > 0 && p <= i32::MAX as i64 => p as i32,
                                             _ => {
@@ -739,18 +742,16 @@ impl KernLockEngine {
                                                 continue;
                                             }
                                         };
-                                        let status = match val
-                                            .get("status")
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            Some(s) => s,
-                                            None => {
-                                                warn!(
+                                        let status =
+                                            match val.get("status").and_then(|v| v.as_str()) {
+                                                Some(s) => s,
+                                                None => {
+                                                    warn!(
                                                     "Rejected heartbeat with missing status field"
                                                 );
-                                                continue;
-                                            }
-                                        };
+                                                    continue;
+                                                }
+                                            };
                                         // Liveness check: kill(pid, 0) == 0
                                         // means the process exists (no signal
                                         // sent). A dead/fabricated pid is

@@ -1484,6 +1484,15 @@ fn test_14_fcntl_flags_validation() {
 
 #[test]
 fn test_15_recovery_deleting_staging_read_permission_denied() {
+    // Permission bits do not deny root (uid 0 bypasses 0o000), so this
+    // test cannot observe a read failure when run as root. Skipping
+    // here is an environment limitation, not a weakened assertion:
+    // the same test runs in CI as a non-root user.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIP test_15: running as root; 0o000 does not deny reads to uid 0");
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let storage = Storage::open_in_memory().unwrap();
     let vault_dir = tmp.path().join("vault");
@@ -1540,6 +1549,13 @@ fn test_15_recovery_deleting_staging_read_permission_denied() {
 
 #[test]
 fn test_16_recovery_kernlock_staging_read_permission_denied() {
+    // See test_15: permission bits do not deny root, so the read
+    // failure this test asserts cannot occur when run as uid 0.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIP test_16: running as root; 0o000 does not deny reads to uid 0");
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let storage = Storage::open_in_memory().unwrap();
     let vault_dir = tmp.path().join("vault");
