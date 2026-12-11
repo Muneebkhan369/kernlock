@@ -64,7 +64,6 @@ use {
     },
     std::fs,
     std::path::PathBuf,
-    std::thread,
     tracing::{error, warn},
     uuid::Uuid,
 };
@@ -785,17 +784,203 @@ static GLOBAL_FANOTIFY_HEALTH: std::sync::RwLock<FanotifyMonitorHealth> =
 #[cfg(target_os = "linux")]
 static GLOBAL_FANOTIFY_REASON: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
-#[derive(Clone)]
+/// Mutable monitor state shared between the owning handle, the reader
+/// thread, and worker threads. Health is *derived* from coverage and
+/// degradation flags by [`MonitorShared::refresh`], never set to
+/// `Running` while a selected mount is unmarked.
+struct MonitorShared {
+    health: FanotifyMonitorHealth,
+    reason: Option<String>,
+    monitored_mounts: Vec<String>,
+    unmonitored_mounts: Vec<String>,
+    excluded_mounts: Vec<String>,
+    /// Selected mounts with a live fanotify mark, by identity.
+    marked: HashMap<MountIdentity, MountEntry>,
+    /// Selected mounts that could not be marked, with the error.
+    unmarked: HashMap<MountIdentity, (MountEntry, String)>,
+    exec_supported: bool,
+    whole_system: bool,
+    explicit_target: Option<String>,
+    overflow_pending_resync: bool,
+    overflow_count: u64,
+    transient_degraded: Option<String>,
+    terminal: Option<FanotifyMonitorHealth>,
+    started_once: bool,
+    stopped: bool,
+}
+
+impl MonitorShared {
+    fn new() -> Self {
+        Self {
+            health: FanotifyMonitorHealth::Uninitialized,
+            reason: None,
+            monitored_mounts: Vec::new(),
+            unmonitored_mounts: Vec::new(),
+            excluded_mounts: Vec::new(),
+            marked: HashMap::new(),
+            unmarked: HashMap::new(),
+            exec_supported: true,
+            whole_system: false,
+            explicit_target: None,
+            overflow_pending_resync: false,
+            overflow_count: 0,
+            transient_degraded: None,
+            terminal: None,
+            started_once: false,
+            stopped: false,
+        }
+    }
+
+    fn degraded_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if !self.exec_supported {
+            reasons.push(
+                "FAN_OPEN_EXEC_PERM unsupported; FAN_OPEN_PERM only, execution blocking unavailable"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = unmonitored_mounts_reason(&self.unmonitored_mounts) {
+            reasons.push(reason);
+        }
+        if self.overflow_pending_resync {
+            reasons.push(
+                "kernel event queue overflowed; events were dropped, resync pending".to_string(),
+            );
+        }
+        if let Some(reason) = &self.transient_degraded {
+            reasons.push(reason.clone());
+        }
+        reasons
+    }
+
+    /// Recompute health from state. `Degraded` whenever coverage is
+    /// incomplete or a failure was recorded; `Running` only when the
+    /// loop is running with full coverage.
+    fn refresh(&mut self, running: bool) {
+        if let Some(terminal) = self.terminal {
+            self.health = terminal;
+            return;
+        }
+        let reasons = self.degraded_reasons();
+        if !reasons.is_empty() {
+            self.health = FanotifyMonitorHealth::Degraded;
+            self.reason = Some(reasons.join("; "));
+        } else if running {
+            self.health = FanotifyMonitorHealth::Running;
+            self.reason = None;
+        } else if self.started_once || self.whole_system || !self.monitored_mounts.is_empty() {
+            self.health = FanotifyMonitorHealth::Initialized;
+            self.reason = None;
+        }
+    }
+
+    fn sync_mount_lists(&mut self) {
+        if !self.whole_system {
+            return;
+        }
+        let mut monitored: Vec<String> = self.marked.values().map(|e| e.describe()).collect();
+        monitored.sort();
+        // Root first for readability, matching selection order.
+        monitored.sort_by(|a, b| {
+            (!a.starts_with("/ ("))
+                .cmp(&(!b.starts_with("/ (")))
+                .then(a.cmp(b))
+        });
+        self.monitored_mounts = monitored;
+        let mut unmonitored: Vec<String> = self
+            .unmarked
+            .values()
+            .map(|(entry, err)| format!("{}: {}", entry.describe(), err))
+            .collect();
+        unmonitored.sort();
+        self.unmonitored_mounts = unmonitored;
+    }
+}
+
+/// One permission event awaiting exactly one response. The `claimed`
+/// flag is the single-winner arbitration between the worker that
+/// scanned it, the deadline expirer, queue-overflow handling, and
+/// shutdown: whoever claims it writes the response and closes the
+/// event fd; everyone else discards their result.
+#[cfg(target_os = "linux")]
+struct PendingEvent {
+    event_fd: i32,
+    deadline: Instant,
+    mode: SecurityMode,
+    claimed: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxInner {
+    fd: i32,
+    fd_closed: AtomicBool,
+    /// Serializes response writes against each other and against
+    /// closing the fanotify fd, so no thread ever writes to a closed
+    /// (and possibly reused) descriptor.
+    response_lock: Mutex<()>,
+    wake_r: i32,
+    wake_w: i32,
+    wake_closed: AtomicBool,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    reader_id: Mutex<Option<std::thread::ThreadId>>,
+    pending: Mutex<HashMap<u64, Arc<PendingEvent>>>,
+    next_id: std::sync::atomic::AtomicU64,
+    cache: VerdictCache,
+    config: FanotifyMonitorConfig,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxInner {
+    fn close_fanotify_fd(&self) {
+        if self.fd_closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Hold the response lock so a worker mid-response finishes its
+        // write before the fd disappears; later responders see
+        // fd_closed and skip the write entirely.
+        let _guard = self.response_lock.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { libc::close(self.fd) };
+    }
+
+    fn close_wake_pipe(&self) {
+        if self.wake_closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            libc::close(self.wake_r);
+            libc::close(self.wake_w);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxInner {
+    fn drop(&mut self) {
+        self.close_fanotify_fd();
+        self.close_wake_pipe();
+    }
+}
+
+/// Handle to the fanotify permission monitor. The owning handle stops
+/// the monitor on drop; clones (held by reader/worker threads) do not.
 pub struct FanotifyPermissionMonitor {
-    #[cfg(target_os = "linux")]
-    fanotify_fd: i32,
-    health: Arc<RwLock<FanotifyMonitorHealth>>,
-    health_reason: Arc<RwLock<Option<String>>>,
+    shared: Arc<RwLock<MonitorShared>>,
     is_running: Arc<AtomicBool>,
-    exec_blocking_supported: Arc<AtomicBool>,
-    monitored_mounts: Arc<RwLock<Vec<String>>>,
-    unmonitored_mounts: Arc<RwLock<Vec<String>>>,
-    excluded_mounts: Arc<RwLock<Vec<String>>>,
+    owner: bool,
+    #[cfg(target_os = "linux")]
+    inner: Option<Arc<LinuxInner>>,
+}
+
+impl Clone for FanotifyPermissionMonitor {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            is_running: self.is_running.clone(),
+            owner: false,
+            #[cfg(target_os = "linux")]
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -803,6 +988,33 @@ struct MarkOutcome {
     monitored: Vec<String>,
     unmonitored: Vec<String>,
     exec_supported: bool,
+}
+
+#[cfg(target_os = "linux")]
+enum MarkEntryOutcome {
+    Marked,
+    /// Marked FAN_OPEN_PERM only: execution on this mount is not
+    /// blocked, so it counts as unmonitored for coverage.
+    OpenOnly(String),
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+struct ScanJob {
+    id: u64,
+    /// Dup of the event fd owned by the worker; closed after scanning.
+    dup_fd: i32,
+    pid: i32,
+    mask: u64,
+    policy: PolicyConfig,
+    pending: Arc<PendingEvent>,
+}
+
+#[cfg(target_os = "linux")]
+struct EvalOutcome {
+    decision: u32,
+    threat: Option<(SecurityEvent, ThreatAlert)>,
+    failure: Option<EventFailure>,
 }
 
 impl FanotifyPermissionMonitor {
@@ -814,27 +1026,23 @@ impl FanotifyPermissionMonitor {
         Self::probe_support().exec_blocking_available
     }
 
+    fn shared_read(&self) -> std::sync::RwLockReadGuard<'_, MonitorShared> {
+        self.shared.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shared_write(&self) -> std::sync::RwLockWriteGuard<'_, MonitorShared> {
+        self.shared.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn health(&self) -> FanotifyMonitorHealth {
-        self.health
-            .read()
-            .map(|h| *h)
-            .unwrap_or(FanotifyMonitorHealth::Failed)
+        self.shared_read().health
     }
 
     pub fn health_reason(&self) -> Option<String> {
-        self.health_reason
-            .read()
-            .map(|r| r.clone())
-            .unwrap_or_default()
+        self.shared_read().reason.clone()
     }
 
-    pub fn set_health(&self, health: FanotifyMonitorHealth, reason: Option<String>) {
-        if let Ok(mut h) = self.health.write() {
-            *h = health;
-        }
-        if let Ok(mut r) = self.health_reason.write() {
-            *r = reason.clone();
-        }
+    fn mirror_global(health: FanotifyMonitorHealth, reason: Option<String>) {
         #[cfg(target_os = "linux")]
         {
             if let Ok(mut gh) = GLOBAL_FANOTIFY_HEALTH.write() {
@@ -843,6 +1051,53 @@ impl FanotifyPermissionMonitor {
             if let Ok(mut gr) = GLOBAL_FANOTIFY_REASON.write() {
                 *gr = reason;
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (health, reason);
+        }
+    }
+
+    pub fn set_health(&self, health: FanotifyMonitorHealth, reason: Option<String>) {
+        {
+            let mut shared = self.shared_write();
+            shared.health = health;
+            shared.reason = reason.clone();
+            if matches!(
+                health,
+                FanotifyMonitorHealth::Failed | FanotifyMonitorHealth::Stopped
+            ) {
+                shared.terminal = Some(health);
+            }
+        }
+        Self::mirror_global(health, reason);
+    }
+
+    /// Re-derive health from coverage/degradation state and mirror it.
+    fn refresh_health(&self) {
+        let (health, reason) = {
+            let mut shared = self.shared_write();
+            shared.refresh(self.is_running.load(Ordering::SeqCst));
+            (shared.health, shared.reason.clone())
+        };
+        Self::mirror_global(health, reason);
+    }
+
+    fn set_transient_degraded(&self, reason: String) {
+        {
+            let mut shared = self.shared_write();
+            shared.transient_degraded = Some(reason);
+        }
+        self.refresh_health();
+    }
+
+    fn clear_transient_degraded(&self) {
+        let had = {
+            let mut shared = self.shared_write();
+            shared.transient_degraded.take().is_some()
+        };
+        if had {
+            self.refresh_health();
         }
     }
 
@@ -953,25 +1208,12 @@ impl FanotifyPermissionMonitor {
         }
     }
 
-    /// Read `/proc/mounts` and select the mounts fanotify must mark.
-    /// Mountpoints that are not directories (single-file bind mounts such
-    /// as Docker's `/etc/hosts`) are moved to `excluded`: no binary can be
-    /// executed from a file mount, and marking one would only add failure
-    /// noise. Root is always present in `selected` so init attempts it
-    /// even if `/proc/mounts` is unreadable or incomplete.
+    /// Post-process a raw selection: single-file bind mounts (e.g.
+    /// Docker's `/etc/hosts`) move to `excluded` — no binary executes
+    /// from a file mount — and root is always present in `selected` so
+    /// init attempts it even if the mount table was incomplete.
     #[cfg(target_os = "linux")]
-    pub fn discover_mount_selection() -> MountSelection {
-        // mountinfo is preferred: it carries device/root identity for
-        // mark tracking and hot-plug diffing. /proc/mounts is the
-        // fallback for kernels/environments without it.
-        let mut selection = match fs::read_to_string("/proc/self/mountinfo") {
-            Ok(content) => parse_mountinfo_selection(&content),
-            Err(_) => match fs::read_to_string("/proc/mounts") {
-                Ok(content) => parse_mount_selection(&content),
-                Err(_) => MountSelection::default(),
-            },
-        };
-
+    fn finalize_selection(mut selection: MountSelection) -> MountSelection {
         let mut still_selected = Vec::new();
         for entry in selection.selected.drain(..) {
             match fs::metadata(&entry.mountpoint) {
@@ -1002,6 +1244,32 @@ impl FanotifyPermissionMonitor {
         selection
     }
 
+    /// Read the current mount table and select mounts to mark.
+    /// mountinfo is preferred (device/root identity for mark tracking
+    /// and hot-plug diffing); `/proc/mounts` is the fallback. Err only
+    /// when neither is readable, so reconcile can keep previous
+    /// coverage state instead of fabricating an empty one.
+    #[cfg(target_os = "linux")]
+    pub fn discover_mount_selection_result() -> Result<MountSelection, String> {
+        match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(content) => Ok(Self::finalize_selection(parse_mountinfo_selection(
+                &content,
+            ))),
+            Err(mountinfo_err) => match fs::read_to_string("/proc/mounts") {
+                Ok(content) => Ok(Self::finalize_selection(parse_mount_selection(&content))),
+                Err(mounts_err) => Err(format!(
+                    "cannot read /proc/self/mountinfo ({mountinfo_err}) or /proc/mounts ({mounts_err})"
+                )),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn discover_mount_selection() -> MountSelection {
+        Self::discover_mount_selection_result()
+            .unwrap_or_else(|_| Self::finalize_selection(MountSelection::default()))
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn discover_mount_selection() -> MountSelection {
         MountSelection::default()
@@ -1027,17 +1295,63 @@ impl FanotifyPermissionMonitor {
         }
     }
 
-    /// Mark every selected mount on `fd`. Failure to mark `/` is a hard
-    /// error (preserving the previous root-only init behavior); failure on
-    /// any other mount is recorded in `unmonitored` and marking continues,
-    /// so one unmarkable mount does not lose coverage of the rest — but
-    /// the caller must then report Degraded, never full Active.
-    ///
-    /// `EINVAL` on the exec mask means the kernel/filesystem lacks
-    /// `FAN_OPEN_EXEC_PERM`: on `/` that downgrades the whole monitor to
-    /// `FAN_OPEN_PERM`-only (`exec_supported = false`); on a single other
-    /// mount it falls back to open-perm for that mount and counts it
-    /// unmonitored, because execution there is not blocked.
+    #[cfg(target_os = "linux")]
+    fn unmark_mount(fd: i32, mountpoint: &str) {
+        if let Ok(c_path) = std::ffi::CString::new(mountpoint) {
+            // Best effort: the mount may already be gone (the kernel
+            // drops its marks on unmount) or the path may no longer
+            // resolve. Tracking removal is what matters.
+            unsafe {
+                libc::fanotify_mark(
+                    fd,
+                    libc::FAN_MARK_REMOVE | libc::FAN_MARK_MOUNT,
+                    libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM,
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                );
+            }
+        }
+    }
+
+    /// Mark one mount. `EINVAL` on the exec mask means the
+    /// kernel/filesystem lacks `FAN_OPEN_EXEC_PERM`: fall back to
+    /// open-perm only and report `OpenOnly` (execution there is not
+    /// blocked, so coverage counts it unmonitored).
+    #[cfg(target_os = "linux")]
+    fn mark_entry(fd: i32, entry: &MountEntry, exec_supported: bool) -> MarkEntryOutcome {
+        let mask = if exec_supported {
+            libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM
+        } else {
+            libc::FAN_OPEN_PERM
+        };
+        match Self::mark_mount(fd, &entry.mountpoint, mask) {
+            Ok(()) => {
+                if exec_supported {
+                    MarkEntryOutcome::Marked
+                } else {
+                    MarkEntryOutcome::OpenOnly(
+                        "FAN_OPEN_EXEC_PERM unsupported; marked FAN_OPEN_PERM only, execution there is not blocked"
+                            .to_string(),
+                    )
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) && exec_supported => {
+                match Self::mark_mount(fd, &entry.mountpoint, libc::FAN_OPEN_PERM) {
+                    Ok(()) => MarkEntryOutcome::OpenOnly(format!(
+                        "FAN_OPEN_EXEC_PERM unsupported on this mount ({err}); marked FAN_OPEN_PERM only, execution there is not blocked"
+                    )),
+                    Err(fallback_err) => {
+                        MarkEntryOutcome::Failed(format!("fanotify_mark failed: {fallback_err}"))
+                    }
+                }
+            }
+            Err(err) => MarkEntryOutcome::Failed(format!("fanotify_mark failed: {err}")),
+        }
+    }
+
+    /// Mark every selected mount on `fd` (probe path). Failure to mark
+    /// `/` is a hard error; failure on any other mount is recorded in
+    /// `unmonitored` and marking continues.
     #[cfg(target_os = "linux")]
     fn mark_selected_mounts(fd: i32, selected: &[MountEntry]) -> Result<MarkOutcome, String> {
         let mut outcome = MarkOutcome {
@@ -1045,45 +1359,185 @@ impl FanotifyPermissionMonitor {
             unmonitored: Vec::new(),
             exec_supported: true,
         };
-        let mut mask = libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM;
-
         for entry in selected {
             let is_root = entry.mountpoint == "/";
-            match Self::mark_mount(fd, &entry.mountpoint, mask) {
-                Ok(()) => outcome.monitored.push(entry.describe()),
-                Err(err) if err.raw_os_error() == Some(libc::EINVAL) && outcome.exec_supported => {
-                    match Self::mark_mount(fd, &entry.mountpoint, libc::FAN_OPEN_PERM) {
-                        Ok(()) if is_root => {
-                            outcome.exec_supported = false;
-                            mask = libc::FAN_OPEN_PERM;
-                            outcome.monitored.push(entry.describe());
-                        }
-                        Ok(()) => outcome.unmonitored.push(format!(
-                            "{}: FAN_OPEN_EXEC_PERM unsupported on this mount ({}); marked FAN_OPEN_PERM only, execution there is not blocked",
-                            entry.describe(),
-                            err
-                        )),
-                        Err(fallback_err) if is_root => {
-                            return Err(format!("fanotify_mark failed: {}", fallback_err));
-                        }
-                        Err(fallback_err) => outcome.unmonitored.push(format!(
-                            "{}: fanotify_mark failed: {}",
-                            entry.describe(),
-                            fallback_err
-                        )),
+            match Self::mark_entry(fd, entry, outcome.exec_supported) {
+                MarkEntryOutcome::Marked => outcome.monitored.push(entry.describe()),
+                MarkEntryOutcome::OpenOnly(reason) => {
+                    if is_root {
+                        outcome.exec_supported = false;
+                        outcome.monitored.push(entry.describe());
+                    } else {
+                        outcome
+                            .unmonitored
+                            .push(format!("{}: {}", entry.describe(), reason));
                     }
                 }
-                Err(err) if is_root => {
-                    return Err(format!("fanotify_mark failed: {}", err));
+                MarkEntryOutcome::Failed(reason) => {
+                    if is_root {
+                        return Err(reason);
+                    }
+                    outcome
+                        .unmonitored
+                        .push(format!("{}: {}", entry.describe(), reason));
                 }
-                Err(err) => outcome.unmonitored.push(format!(
-                    "{}: fanotify_mark failed: {}",
-                    entry.describe(),
-                    err
-                )),
             }
         }
         Ok(outcome)
+    }
+
+    /// Reconcile live marks with a freshly-read mount selection:
+    /// mark added mounts, retry previously-unmarked mounts, untrack
+    /// (and best-effort unmark) removed mounts, never duplicate-mark
+    /// an unchanged mount. Health is refreshed from the result, so
+    /// coverage loss degrades and coverage restoration recovers.
+    ///
+    /// When a different filesystem is remounted/stacked on a
+    /// mountpoint, the old identity is removed and the new one added;
+    /// the old mount is *not* unmarked by path, because the path now
+    /// resolves to the new mount and unmarking would strip its mark.
+    #[cfg(target_os = "linux")]
+    fn apply_selection(&self, selection: MountSelection) -> Result<(), String> {
+        if !self.shared_read().whole_system {
+            return Err(
+                "mount selection reconcile only applies to whole-system monitors".to_string(),
+            );
+        }
+        let Some(inner) = &self.inner else {
+            return Err("fanotify monitor has no kernel fd".to_string());
+        };
+        if inner.fd_closed.load(Ordering::SeqCst) {
+            return Err("fanotify fd is closed".to_string());
+        }
+        let fd = inner.fd;
+
+        let (previously_tracked, exec_supported) = {
+            let shared = self.shared_read();
+            let mut tracked: Vec<MountEntry> = shared.marked.values().cloned().collect();
+            tracked.extend(shared.unmarked.values().map(|(e, _)| e.clone()));
+            (tracked, shared.exec_supported)
+        };
+        let diff = diff_selected_mounts(&previously_tracked, &selection.selected);
+        let new_mountpoints: HashSet<&str> = selection
+            .selected
+            .iter()
+            .map(|e| e.mountpoint.as_str())
+            .collect();
+
+        for removed in &diff.removed {
+            if !new_mountpoints.contains(removed.mountpoint.as_str()) {
+                Self::unmark_mount(fd, &removed.mountpoint);
+            }
+            info!(
+                "fanotify mount removed from coverage tracking: {}",
+                removed.describe()
+            );
+        }
+
+        // Mark added mounts and retry unchanged-but-unmarked ones.
+        let mut exec_supported = exec_supported;
+        let to_mark: Vec<MountEntry> = {
+            let shared = self.shared_read();
+            selection
+                .selected
+                .iter()
+                .filter(|entry| !shared.marked.contains_key(&entry.identity()))
+                .cloned()
+                .collect()
+        };
+        let mut results: Vec<(MountEntry, MarkEntryOutcome)> = Vec::new();
+        for entry in to_mark {
+            let outcome = Self::mark_entry(fd, &entry, exec_supported);
+            if entry.mountpoint == "/" && matches!(outcome, MarkEntryOutcome::OpenOnly(_)) {
+                exec_supported = false;
+            }
+            results.push((entry, outcome));
+        }
+
+        {
+            let mut shared = self.shared_write();
+            shared.exec_supported = exec_supported;
+            for removed in &diff.removed {
+                shared.marked.remove(&removed.identity());
+                shared.unmarked.remove(&removed.identity());
+            }
+            for (entry, outcome) in results {
+                match outcome {
+                    MarkEntryOutcome::Marked => {
+                        info!("fanotify marked mount {}", entry.describe());
+                        shared.unmarked.remove(&entry.identity());
+                        shared.marked.insert(entry.identity(), entry);
+                    }
+                    MarkEntryOutcome::OpenOnly(reason) if entry.mountpoint == "/" => {
+                        // Root open-only: exec blocking unavailable
+                        // globally; degraded via exec_supported.
+                        shared.unmarked.remove(&entry.identity());
+                        shared.marked.insert(entry.identity(), entry);
+                        let _ = reason;
+                    }
+                    MarkEntryOutcome::OpenOnly(reason) | MarkEntryOutcome::Failed(reason) => {
+                        warn!(
+                            "fanotify could not mark mount {}: {}",
+                            entry.describe(),
+                            reason
+                        );
+                        shared.marked.remove(&entry.identity());
+                        shared.unmarked.insert(entry.identity(), (entry, reason));
+                    }
+                }
+            }
+            shared.excluded_mounts = selection.excluded.iter().map(|e| e.describe()).collect();
+            shared.sync_mount_lists();
+        }
+        self.refresh_health();
+        Ok(())
+    }
+
+    /// Re-read the mount table and reconcile marks. Used by the reader
+    /// loop on mountinfo wakeups, on the fallback poll interval, and
+    /// for overflow resync.
+    #[cfg(target_os = "linux")]
+    fn reconcile_mounts(&self) -> Result<(), String> {
+        let selection = Self::discover_mount_selection_result()?;
+        self.apply_selection(selection)
+    }
+
+    /// Re-apply the explicit-target inode mark after queue overflow.
+    #[cfg(target_os = "linux")]
+    fn resync_explicit_target(&self) -> Result<(), String> {
+        let Some(inner) = &self.inner else {
+            return Err("fanotify monitor has no kernel fd".to_string());
+        };
+        let (target, exec_supported) = {
+            let shared = self.shared_read();
+            (shared.explicit_target.clone(), shared.exec_supported)
+        };
+        let Some(target) = target else {
+            return Err("no explicit target recorded".to_string());
+        };
+        let c_path = std::ffi::CString::new(target.as_str()).map_err(|e| e.to_string())?;
+        let mask = if exec_supported {
+            libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD
+        } else {
+            libc::FAN_OPEN_PERM | FAN_EVENT_ON_CHILD
+        };
+        let res = unsafe {
+            libc::fanotify_mark(
+                inner.fd,
+                libc::FAN_MARK_ADD,
+                mask,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+            )
+        };
+        if res < 0 {
+            Err(format!(
+                "fanotify_mark re-apply failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1093,36 +1547,64 @@ impl FanotifyPermissionMonitor {
 
     #[cfg(target_os = "linux")]
     pub fn init_with_target(target: Option<&Path>) -> Result<Self, String> {
+        Self::init_with_target_and_config(target, FanotifyMonitorConfig::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn init_with_target_and_config(
+        target: Option<&Path>,
+        config: FanotifyMonitorConfig,
+    ) -> Result<Self, String> {
         let fd = unsafe {
             libc::fanotify_init(
                 libc::FAN_CLASS_CONTENT | libc::FAN_NONBLOCK | libc::FAN_CLOEXEC,
                 (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32,
             )
         };
-
         if fd < 0 {
             return Err(format!(
                 "fanotify_init failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
+        let mut wake_fds = [0i32; 2];
+        if unsafe { libc::pipe2(wake_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(format!("fanotify wake pipe creation failed: {err}"));
+        }
 
-        // Explicit-target init (tests, scoped monitoring) is unchanged:
-        // one inode mark on the target. Whole-system init (None) marks
-        // every selected mount; previously it marked only `/`, so
-        // binaries on a separate /home, /tmp or USB mount executed
-        // unblocked while protection reported Active.
-        let (exec_supported, monitored, unmonitored, excluded) = match target {
+        let inner = Arc::new(LinuxInner {
+            fd,
+            fd_closed: AtomicBool::new(false),
+            response_lock: Mutex::new(()),
+            wake_r: wake_fds[0],
+            wake_w: wake_fds[1],
+            wake_closed: AtomicBool::new(false),
+            reader: Mutex::new(None),
+            reader_id: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            cache: VerdictCache::new(config.cache_capacity, config.cache_ttl),
+            config,
+        });
+        let monitor = Self {
+            shared: Arc::new(RwLock::new(MonitorShared::new())),
+            is_running: Arc::new(AtomicBool::new(false)),
+            owner: true,
+            inner: Some(inner),
+        };
+
+        match target {
             Some(target_path) => {
+                // Explicit-target init (tests, scoped monitoring): one
+                // inode mark on the target, no mount watching.
                 let mut exec_supported = true;
                 let mask = libc::FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD;
                 let target_path_str = target_path.to_string_lossy().to_string();
                 let target_c = match std::ffi::CString::new(target_path_str.as_str()) {
                     Ok(c) => c,
-                    Err(e) => {
-                        unsafe { libc::close(fd) };
-                        return Err(e.to_string());
-                    }
+                    Err(e) => return Err(e.to_string()),
                 };
                 let res = unsafe {
                     libc::fanotify_mark(
@@ -1147,99 +1629,64 @@ impl FanotifyPermissionMonitor {
                             )
                         };
                         if fallback < 0 {
-                            unsafe { libc::close(fd) };
                             return Err(format!(
                                 "fanotify_mark failed: {}",
                                 std::io::Error::last_os_error()
                             ));
                         }
                     } else {
-                        unsafe { libc::close(fd) };
-                        return Err(format!("fanotify_mark failed: {}", err));
+                        return Err(format!("fanotify_mark failed: {err}"));
                     }
                 }
-                (
-                    exec_supported,
-                    vec![target_path_str],
-                    Vec::new(),
-                    Vec::new(),
-                )
+                {
+                    let mut shared = monitor.shared_write();
+                    shared.exec_supported = exec_supported;
+                    shared.explicit_target = Some(target_path_str.clone());
+                    shared.monitored_mounts = vec![target_path_str];
+                }
             }
             None => {
-                // Coverage is the mount set at init time. A filesystem
-                // mounted afterwards (e.g. USB inserted later) is not
-                // marked until the monitor restarts; watching mountinfo
-                // for new mounts is future work, recorded in AUDIT.md.
-                let selection = Self::discover_mount_selection();
-                let excluded: Vec<String> =
-                    selection.excluded.iter().map(|e| e.describe()).collect();
-                match Self::mark_selected_mounts(fd, &selection.selected) {
-                    Ok(outcome) => (
-                        outcome.exec_supported,
-                        outcome.monitored,
-                        outcome.unmonitored,
-                        excluded,
-                    ),
-                    Err(e) => {
-                        unsafe { libc::close(fd) };
-                        return Err(e);
-                    }
+                // Whole-system init: mark every selected mount.
+                // Mounts appearing later are picked up by mountinfo
+                // watching in the reader loop.
+                {
+                    let mut shared = monitor.shared_write();
+                    shared.whole_system = true;
+                }
+                let selection = Self::discover_mount_selection_result()?;
+                monitor.apply_selection(selection)?;
+                // Failure to mark `/` remains a hard init error.
+                let root_unmarked = {
+                    let shared = monitor.shared_read();
+                    shared
+                        .unmarked
+                        .values()
+                        .find(|(e, _)| e.mountpoint == "/")
+                        .map(|(_, err)| err.clone())
+                };
+                if let Some(err) = root_unmarked {
+                    return Err(err);
                 }
             }
-        };
+        }
 
-        // Partial coverage (or no exec blocking) is Degraded from the
-        // start, and start() must not upgrade it to Running/Active.
-        let degraded_reason = Self::coverage_degraded_reason(exec_supported, &unmonitored);
-        let initial_health = if degraded_reason.is_some() {
-            FanotifyMonitorHealth::Degraded
-        } else {
-            FanotifyMonitorHealth::Initialized
+        monitor.refresh_health();
+        let (monitored, unmonitored, exec_supported) = {
+            let shared = monitor.shared_read();
+            (
+                shared.monitored_mounts.len(),
+                shared.unmonitored_mounts.len(),
+                shared.exec_supported,
+            )
         };
-
         info!(
             "Fanotify kernel execution blocking monitor initialized (fd: {}, exec_blocking: {}, monitored_mounts: {}, unmonitored_mounts: {})",
-            fd,
-            exec_supported,
-            monitored.len(),
-            unmonitored.len()
+            fd, exec_supported, monitored, unmonitored
         );
-        if let Some(reason) = &degraded_reason {
+        if let Some(reason) = monitor.health_reason() {
             warn!("Fanotify coverage degraded: {}", reason);
         }
-        let monitor = Self {
-            fanotify_fd: fd,
-            health: Arc::new(RwLock::new(initial_health)),
-            health_reason: Arc::new(RwLock::new(degraded_reason.clone())),
-            is_running: Arc::new(AtomicBool::new(false)),
-            exec_blocking_supported: Arc::new(AtomicBool::new(exec_supported)),
-            monitored_mounts: Arc::new(RwLock::new(monitored)),
-            unmonitored_mounts: Arc::new(RwLock::new(unmonitored)),
-            excluded_mounts: Arc::new(RwLock::new(excluded)),
-        };
-        monitor.set_health(initial_health, degraded_reason);
         Ok(monitor)
-    }
-
-    /// Why coverage is degraded, if it is: unmarked selected mounts and/or
-    /// a kernel without `FAN_OPEN_EXEC_PERM`.
-    #[cfg(target_os = "linux")]
-    fn coverage_degraded_reason(exec_supported: bool, unmonitored: &[String]) -> Option<String> {
-        let mut reasons = Vec::new();
-        if !exec_supported {
-            reasons.push(
-                "FAN_OPEN_EXEC_PERM unsupported; FAN_OPEN_PERM only, execution blocking unavailable"
-                    .to_string(),
-            );
-        }
-        if let Some(reason) = unmonitored_mounts_reason(unmonitored) {
-            reasons.push(reason);
-        }
-        if reasons.is_empty() {
-            None
-        } else {
-            Some(reasons.join("; "))
-        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1257,28 +1704,26 @@ impl FanotifyPermissionMonitor {
     }
 
     pub fn is_exec_blocking_supported(&self) -> bool {
-        self.exec_blocking_supported.load(Ordering::SeqCst)
+        self.shared_read().exec_supported
     }
 
     pub fn monitored_mounts(&self) -> Vec<String> {
-        self.monitored_mounts
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.shared_read().monitored_mounts.clone()
     }
 
     pub fn unmonitored_mounts(&self) -> Vec<String> {
-        self.unmonitored_mounts
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.shared_read().unmonitored_mounts.clone()
     }
 
     pub fn excluded_mounts(&self) -> Vec<String> {
-        self.excluded_mounts
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.shared_read().excluded_mounts.clone()
+    }
+
+    /// Number of kernel queue overflows seen since init. Non-zero
+    /// means some permission events were dropped by the kernel and
+    /// could not be blocked retroactively, even after resync.
+    pub fn overflow_count(&self) -> u64 {
+        self.shared_read().overflow_count
     }
 
     #[cfg(target_os = "linux")]
@@ -1291,12 +1736,9 @@ impl FanotifyPermissionMonitor {
             fd: event_fd,
             response: decision,
         };
-
         let mut retries = 0;
         const MAX_RETRIES: usize = 5;
-
         let expected_len = std::mem::size_of::<libc::fanotify_response>() as isize;
-
         while retries < MAX_RETRIES {
             let res = unsafe {
                 libc::write(
@@ -1305,42 +1747,109 @@ impl FanotifyPermissionMonitor {
                     std::mem::size_of::<libc::fanotify_response>(),
                 )
             };
-
             if res == expected_len {
                 return Ok(());
             }
-
             if res >= 0 {
-                // Partial or 0-byte write: treat as non-fatal retryable error
                 retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2 * (retries as u64)));
+                std::thread::sleep(Duration::from_millis(2 * (retries as u64)));
                 continue;
             }
-
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
-                // Interrupted by signal; retry immediately
                 continue;
             }
-
             if err.raw_os_error() == Some(libc::EAGAIN) {
-                // Backoff and retry
                 retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2 * (retries as u64)));
+                std::thread::sleep(Duration::from_millis(2 * (retries as u64)));
                 continue;
             }
-
-            // Fatal write error
             return Err(err);
         }
-
         Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!(
-                "Exceeded {} retries writing fanotify permission response",
-                MAX_RETRIES
-            ),
+            format!("Exceeded {MAX_RETRIES} retries writing fanotify permission response"),
         ))
+    }
+
+    /// Claim a pending event and answer it exactly once. Returns
+    /// `(won_claim, write_ok)`. The event fd is closed by the winner
+    /// even if the write fails (nothing more can be done for that
+    /// event; the failure is recorded as degradation by the caller,
+    /// and other pending events are unaffected).
+    #[cfg(target_os = "linux")]
+    fn respond_pending(inner: &LinuxInner, pending: &PendingEvent, decision: u32) -> (bool, bool) {
+        if pending
+            .claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return (false, true);
+        }
+        let write_ok = {
+            let _guard = inner
+                .response_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inner.fd_closed.load(Ordering::SeqCst) {
+                false
+            } else {
+                match Self::send_response_with_retry(inner.fd, pending.event_fd, decision) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        error!(
+                            "failed to write fanotify permission response for event fd {} (decision {}): {}",
+                            pending.event_fd, decision, e
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        unsafe { libc::close(pending.event_fd) };
+        (true, write_ok)
+    }
+
+    /// Answer pending events that exceeded their scan deadline (or all
+    /// of them on shutdown/fatal error) per the failure policy.
+    #[cfg(target_os = "linux")]
+    fn expire_pending(&self, inner: &LinuxInner, force_all: bool, failure: EventFailure) {
+        let now = Instant::now();
+        let expired: Vec<(u64, Arc<PendingEvent>)> = {
+            let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = pending
+                .iter()
+                .filter(|(_, p)| force_all || p.deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id).map(|p| (id, p)))
+                .collect()
+        };
+        for (_, event) in expired {
+            let decision = match failure_decision(event.mode, failure) {
+                FailureDecision::Deny => libc::FAN_DENY,
+                FailureDecision::Allow => libc::FAN_ALLOW,
+            };
+            let (won, write_ok) = Self::respond_pending(inner, &event, decision);
+            if won {
+                warn!(
+                    "fanotify permission event answered by {:?} policy (mode {:?}, decision {})",
+                    failure, event.mode, decision
+                );
+                if failure != EventFailure::Shutdown {
+                    self.set_transient_degraded(format!(
+                        "permission event(s) answered by {failure:?} failure policy in {:?} mode",
+                        event.mode
+                    ));
+                }
+                if !write_ok && failure != EventFailure::Shutdown {
+                    self.set_transient_degraded(
+                        "failed to write fanotify permission response".to_string(),
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1353,182 +1862,590 @@ impl FanotifyPermissionMonitor {
     ) where
         F: Fn(SecurityEvent, ThreatAlert) + Send + Sync + 'static,
     {
+        let Some(inner) = self.inner.clone() else {
+            self.set_health(
+                FanotifyMonitorHealth::Failed,
+                Some("fanotify monitor has no kernel fd (mock or unsupported)".to_string()),
+            );
+            return;
+        };
+        {
+            let mut shared = self.shared_write();
+            if shared.stopped || inner.fd_closed.load(Ordering::SeqCst) {
+                drop(shared);
+                self.set_health(
+                    FanotifyMonitorHealth::Failed,
+                    Some(
+                        "fanotify monitor was stopped; create a new monitor instance to restart"
+                            .to_string(),
+                    ),
+                );
+                return;
+            }
+            if shared.started_once {
+                return; // already running (or reader exited fatally)
+            }
+            shared.started_once = true;
+        }
         if self.is_running.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Partial mount coverage (or no exec blocking) stays Degraded
-        // while the loop runs: the loop enforcing on marked mounts must
-        // never be reported as full Active protection.
-        match Self::coverage_degraded_reason(
-            self.is_exec_blocking_supported(),
-            &self.unmonitored_mounts(),
-        ) {
-            Some(reason) => self.set_health(FanotifyMonitorHealth::Degraded, Some(reason)),
-            None => self.set_health(FanotifyMonitorHealth::Running, None),
+        // Partial coverage stays Degraded while the loop runs; refresh
+        // derives Running only with full coverage.
+        self.refresh_health();
+
+        let monitor = self.clone();
+        let on_threat: Arc<dyn Fn(SecurityEvent, ThreatAlert) + Send + Sync> = Arc::new(on_threat);
+        let spawned = std::thread::Builder::new()
+            .name("kernlock-fanotify-reader".to_string())
+            .spawn(move || {
+                Self::run_reader(monitor, inner, vault_dir, get_policy, rules, on_threat);
+            });
+        match spawned {
+            Ok(handle) => {
+                let id = handle.thread().id();
+                if let Some(inner) = &self.inner {
+                    *inner.reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                    *inner.reader_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+                }
+            }
+            Err(e) => {
+                self.is_running.store(false, Ordering::SeqCst);
+                self.set_health(
+                    FanotifyMonitorHealth::Failed,
+                    Some(format!("failed to spawn fanotify reader thread: {e}")),
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn start<F>(
+        &self,
+        _vault_dir: std::path::PathBuf,
+        _get_policy: Arc<dyn Fn() -> kernlock_core::PolicyConfig + Send + Sync + 'static>,
+        _rules: Arc<kernlock_core::RuleEngine>,
+        _on_threat: F,
+    ) where
+        F: Fn(kernlock_core::SecurityEvent, kernlock_core::ThreatAlert) + Send + Sync + 'static,
+    {
+        self.set_health(
+            FanotifyMonitorHealth::Failed,
+            Some("fanotify is only supported on Linux kernels".to_string()),
+        );
+    }
+
+    /// Reader thread: polls the fanotify fd, the shutdown wake pipe,
+    /// and `/proc/self/mountinfo` (whole-system mode); dispatches
+    /// permission events to a bounded worker pool; expires scan
+    /// deadlines; reconciles mount coverage; resyncs after queue
+    /// overflow. Scanning never happens on this thread, so a slow scan
+    /// cannot stall event intake or mount watching.
+    #[cfg(target_os = "linux")]
+    fn run_reader(
+        monitor: FanotifyPermissionMonitor,
+        inner: Arc<LinuxInner>,
+        vault_dir: PathBuf,
+        get_policy: Arc<dyn Fn() -> PolicyConfig + Send + Sync + 'static>,
+        rules: Arc<RuleEngine>,
+        on_threat: Arc<dyn Fn(SecurityEvent, ThreatAlert) + Send + Sync>,
+    ) {
+        info!("fanotify kernel permission event loop started");
+        let self_pid = std::process::id() as i32;
+        let whole_system = monitor.shared_read().whole_system;
+
+        // Bounded worker pool + bounded queue.
+        let (job_tx, job_rx) =
+            std::sync::mpsc::sync_channel::<ScanJob>(inner.config.queue_capacity.max(1));
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let mut worker_handles = Vec::new();
+        for i in 0..inner.config.worker_threads.max(1) {
+            let worker_monitor = monitor.clone();
+            let worker_inner = inner.clone();
+            let worker_rx = job_rx.clone();
+            let worker_vault = vault_dir.clone();
+            let worker_rules = rules.clone();
+            let worker_on_threat = on_threat.clone();
+            match std::thread::Builder::new()
+                .name(format!("kernlock-fanotify-worker-{i}"))
+                .spawn(move || {
+                    Self::run_worker(
+                        worker_monitor,
+                        worker_inner,
+                        worker_rx,
+                        worker_vault,
+                        worker_rules,
+                        worker_on_threat,
+                        self_pid,
+                    );
+                }) {
+                Ok(handle) => worker_handles.push(handle),
+                Err(e) => {
+                    error!("failed to spawn fanotify worker thread: {e}");
+                    monitor.set_transient_degraded(format!(
+                        "failed to spawn fanotify worker thread: {e}"
+                    ));
+                }
+            }
+        }
+        if worker_handles.is_empty() {
+            monitor.set_health(
+                FanotifyMonitorHealth::Failed,
+                Some("no fanotify worker threads could be spawned".to_string()),
+            );
+            monitor.is_running.store(false, Ordering::SeqCst);
+            return;
         }
 
-        let self_monitor = self.clone();
-        let is_running = self.is_running.clone();
-        let fanotify_fd = self.fanotify_fd;
-        let self_pid = std::process::id() as i32;
+        // Mountinfo watch fd (whole-system mode only). Polling it with
+        // POLLPRI wakes us on mount changes; the periodic reconcile
+        // below bounds staleness if a wakeup is missed.
+        let mountinfo_fd: i32 = if whole_system {
+            let c_path = std::ffi::CString::new("/proc/self/mountinfo")
+                .unwrap_or_else(|_| std::ffi::CString::new("/proc/mounts").expect("static path"));
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                warn!(
+                    "cannot open /proc/self/mountinfo for watching ({}); falling back to periodic mount reconcile",
+                    std::io::Error::last_os_error()
+                );
+            }
+            fd
+        } else {
+            -1
+        };
 
-        thread::spawn(move || {
-            info!("fanotify kernel permission event loop started");
-            let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_reconcile = Instant::now();
+        let mut fatal: Option<String> = None;
 
-            while is_running.load(Ordering::SeqCst) {
-                let mut pfd = libc::pollfd {
-                    fd: fanotify_fd,
+        while monitor.is_running.load(Ordering::SeqCst) && fatal.is_none() {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: inner.fd,
                     events: libc::POLLIN,
                     revents: 0,
-                };
-
-                let poll_res = unsafe { libc::poll(&mut pfd, 1, 50) };
-                if poll_res < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    }
-                    error!("Fatal fanotify poll error on fd {}: {}", fanotify_fd, err);
-                    self_monitor.set_health(
-                        FanotifyMonitorHealth::Failed,
-                        Some(format!("Fatal poll error: {}", err)),
-                    );
-                    is_running.store(false, Ordering::SeqCst);
-                    break;
-                }
-
-                if poll_res == 0 {
+                },
+                libc::pollfd {
+                    fd: inner.wake_r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: mountinfo_fd,
+                    events: libc::POLLPRI,
+                    revents: 0,
+                },
+            ];
+            let poll_res = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 100) };
+            if poll_res < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
+                fatal = Some(format!("fatal fanotify poll error: {err}"));
+                break;
+            }
 
-                if (pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0 {
-                    error!(
-                        "fanotify fd {} error poll flags: {:#x}",
-                        fanotify_fd, pfd.revents
-                    );
-                    self_monitor.set_health(
-                        FanotifyMonitorHealth::Failed,
-                        Some(format!("Poll returned error flags: {:#x}", pfd.revents)),
-                    );
-                    is_running.store(false, Ordering::SeqCst);
-                    break;
-                }
+            // Deadline expiry runs every cycle regardless of events.
+            monitor.expire_pending(&inner, false, EventFailure::ScanTimeout);
 
-                if (pfd.revents & libc::POLLIN) == 0 {
-                    continue;
-                }
-
-                let n = unsafe {
+            if poll_res > 0 && pfds[1].revents & libc::POLLIN != 0 {
+                // Shutdown wakeup.
+                let mut drain = [0u8; 64];
+                unsafe {
                     libc::read(
-                        fanotify_fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EAGAIN)
-                        || err.raw_os_error() == Some(libc::EINTR)
-                    {
-                        continue;
-                    }
-                    error!("Fatal fanotify event read error: {}", err);
-                    self_monitor.set_health(
-                        FanotifyMonitorHealth::Failed,
-                        Some(format!("Fatal read error: {}", err)),
+                        inner.wake_r,
+                        drain.as_mut_ptr() as *mut libc::c_void,
+                        drain.len(),
                     );
-                    is_running.store(false, Ordering::SeqCst);
-                    break;
                 }
-
-                if n == 0 {
-                    info!("fanotify fd was closed (EOF on read)");
-                    self_monitor.set_health(
-                        FanotifyMonitorHealth::Stopped,
-                        Some("Fanotify file descriptor closed".to_string()),
-                    );
-                    is_running.store(false, Ordering::SeqCst);
+                if !monitor.is_running.load(Ordering::SeqCst) {
                     break;
-                }
-
-                let mut offset = 0;
-                while offset + std::mem::size_of::<libc::fanotify_event_metadata>() <= n as usize {
-                    let metadata = unsafe {
-                        &*(buf[offset..].as_ptr() as *const libc::fanotify_event_metadata)
-                    };
-
-                    // Handle event queue overflow safely without discarding subsequent buffer events
-                    if (metadata.mask & libc::FAN_Q_OVERFLOW) != 0 {
-                        warn!("fanotify kernel event queue overflowed: some events were dropped");
-                        self_monitor.set_health(
-                            FanotifyMonitorHealth::Degraded,
-                            Some(
-                                "Kernel event queue overflowed: some events were dropped"
-                                    .to_string(),
-                            ),
-                        );
-                        let ev_len = metadata.event_len as usize;
-                        if ev_len >= std::mem::size_of::<libc::fanotify_event_metadata>() {
-                            offset += ev_len;
-                        } else {
-                            offset += std::mem::size_of::<libc::fanotify_event_metadata>();
-                        }
-                        continue;
-                    }
-
-                    if metadata.event_len
-                        < std::mem::size_of::<libc::fanotify_event_metadata>() as u32
-                    {
-                        warn!("malformed fanotify event metadata: event_len too short");
-                        break;
-                    }
-
-                    let event_fd = metadata.fd;
-                    let event_pid = metadata.pid;
-                    let event_mask = metadata.mask;
-
-                    if event_fd >= 0 {
-                        let policy = get_policy();
-                        let decision = Self::evaluate_event(
-                            event_fd, event_pid, self_pid, event_mask, &vault_dir, &policy, &rules,
-                            &on_threat,
-                        );
-
-                        // Deliberate permission-response write recovery policy
-                        let send_res =
-                            Self::send_response_with_retry(fanotify_fd, event_fd, decision);
-                        if let Err(e) = send_res {
-                            error!(
-                                "Fatal error sending fanotify permission response for fd {} (decision {}): {}. Transitioning to Failed state.",
-                                event_fd, decision, e
-                            );
-                            self_monitor.set_health(
-                                FanotifyMonitorHealth::Failed,
-                                Some(format!(
-                                    "Failed to write permission response for event fd {}: {}",
-                                    event_fd, e
-                                )),
-                            );
-                            is_running.store(false, Ordering::SeqCst);
-                            unsafe {
-                                libc::close(event_fd);
-                            }
-                            break;
-                        }
-
-                        unsafe {
-                            libc::close(event_fd);
-                        }
-                    }
-
-                    offset += metadata.event_len as usize;
                 }
             }
 
-            info!("fanotify kernel permission event loop terminated");
-        });
+            let mount_changed = poll_res > 0
+                && mountinfo_fd >= 0
+                && pfds[2].revents & (libc::POLLPRI | libc::POLLERR) != 0;
+            // Rate-limit mountinfo-triggered reconciles so a spurious
+            // persistent POLLPRI cannot spin the reader; a real change
+            // is still picked up within the fallback interval.
+            let reconcile_due = whole_system
+                && ((mount_changed && last_reconcile.elapsed() >= Duration::from_millis(200))
+                    || last_reconcile.elapsed() >= inner.config.mount_poll_interval);
+            let overflow_resync_due = monitor.shared_read().overflow_pending_resync;
+            if overflow_resync_due && !whole_system {
+                // Explicit-target monitor: resync re-applies the inode
+                // mark (idempotent) instead of reconciling mounts.
+                match monitor.resync_explicit_target() {
+                    Ok(()) => {
+                        let count = {
+                            let mut shared = monitor.shared_write();
+                            shared.overflow_pending_resync = false;
+                            shared.overflow_count
+                        };
+                        info!(
+                            "fanotify queue-overflow resync complete (total overflows: {count}); target mark re-verified"
+                        );
+                        monitor.refresh_health();
+                    }
+                    Err(e) => {
+                        warn!("fanotify explicit-target resync failed: {e}");
+                        monitor
+                            .set_transient_degraded(format!("queue-overflow resync failed: {e}"));
+                    }
+                }
+            }
+            if reconcile_due || (overflow_resync_due && whole_system) {
+                last_reconcile = Instant::now();
+                if mountinfo_fd >= 0 {
+                    // Drain + rewind to clear the POLLPRI signal.
+                    let mut drain = [0u8; 4096];
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                mountinfo_fd,
+                                drain.as_mut_ptr() as *mut libc::c_void,
+                                drain.len(),
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                    }
+                    unsafe { libc::lseek(mountinfo_fd, 0, libc::SEEK_SET) };
+                }
+                match monitor.reconcile_mounts() {
+                    Ok(()) => {
+                        if overflow_resync_due {
+                            // Marks re-verified: overflow degradation
+                            // recovers without a restart. Dropped
+                            // events stay counted/logged.
+                            let count = {
+                                let mut shared = monitor.shared_write();
+                                shared.overflow_pending_resync = false;
+                                shared.overflow_count
+                            };
+                            info!(
+                                "fanotify queue-overflow resync complete (total overflows: {count}); coverage re-verified"
+                            );
+                            monitor.refresh_health();
+                        }
+                    }
+                    Err(e) => {
+                        warn!("fanotify mount reconcile failed: {e}");
+                        monitor.set_transient_degraded(format!(
+                            "mount coverage reconcile failed: {e}"
+                        ));
+                    }
+                }
+            }
+
+            if poll_res == 0 {
+                continue;
+            }
+            if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+                fatal = Some(format!(
+                    "fanotify fd poll error flags: {:#x}",
+                    pfds[0].revents
+                ));
+                break;
+            }
+            if pfds[0].revents & libc::POLLIN == 0 {
+                continue;
+            }
+
+            let n =
+                unsafe { libc::read(inner.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EINTR)
+                {
+                    continue;
+                }
+                fatal = Some(format!("fatal fanotify event read error: {err}"));
+                break;
+            }
+            if n == 0 {
+                fatal = Some("fanotify fd closed (EOF on read)".to_string());
+                break;
+            }
+
+            let events = parse_event_buffer(&buf[..n as usize]);
+            for event in events {
+                match event {
+                    ParsedEvent::QueueOverflow => {
+                        let count = {
+                            let mut shared = monitor.shared_write();
+                            shared.overflow_count += 1;
+                            shared.overflow_pending_resync = true;
+                            shared.overflow_count
+                        };
+                        warn!(
+                            "fanotify kernel event queue overflowed (total {count}): some events were dropped; Degraded until resync"
+                        );
+                        monitor.refresh_health();
+                    }
+                    ParsedEvent::Notification { .. } => {}
+                    ParsedEvent::Malformed { reason, pending_fd } => {
+                        warn!("malformed fanotify event: {reason}");
+                        monitor
+                            .set_transient_degraded(format!("malformed fanotify event: {reason}"));
+                        if let Some(event_fd) = pending_fd {
+                            let policy = get_policy();
+                            let pending = PendingEvent {
+                                event_fd,
+                                deadline: Instant::now(),
+                                mode: policy.mode,
+                                claimed: AtomicBool::new(false),
+                            };
+                            let decision =
+                                match failure_decision(policy.mode, EventFailure::MalformedEvent) {
+                                    FailureDecision::Deny => libc::FAN_DENY,
+                                    FailureDecision::Allow => libc::FAN_ALLOW,
+                                };
+                            Self::respond_pending(&inner, &pending, decision);
+                        }
+                        // Continue with the rest of the buffer: a
+                        // malformed event never abandons its neighbours.
+                    }
+                    ParsedEvent::Permission {
+                        fd: event_fd,
+                        pid,
+                        mask,
+                    } => {
+                        if pid == self_pid {
+                            // Never block (or queue-delay) the daemon
+                            // itself.
+                            let pending = PendingEvent {
+                                event_fd,
+                                deadline: Instant::now(),
+                                mode: SecurityMode::Audit,
+                                claimed: AtomicBool::new(false),
+                            };
+                            Self::respond_pending(&inner, &pending, libc::FAN_ALLOW);
+                            continue;
+                        }
+                        let policy = get_policy();
+                        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+                        let pending = Arc::new(PendingEvent {
+                            event_fd,
+                            deadline: Instant::now() + inner.config.scan_timeout,
+                            mode: policy.mode,
+                            claimed: AtomicBool::new(false),
+                        });
+                        {
+                            let mut registry =
+                                inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            registry.insert(id, pending.clone());
+                        }
+                        // Workers scan a dup of the event fd, so the
+                        // original can be answered/closed by the
+                        // deadline expirer without invalidating an
+                        // in-flight scan or risking fd reuse.
+                        let dup_fd = unsafe { libc::dup(event_fd) };
+                        if dup_fd < 0 {
+                            warn!(
+                                "failed to dup fanotify event fd {event_fd}: {}",
+                                std::io::Error::last_os_error()
+                            );
+                            monitor.expire_one(&inner, id, &pending, EventFailure::ScanError);
+                            continue;
+                        }
+                        let job = ScanJob {
+                            id,
+                            dup_fd,
+                            pid,
+                            mask,
+                            policy,
+                            pending: pending.clone(),
+                        };
+                        match job_tx.try_send(job) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                                unsafe { libc::close(job.dup_fd) };
+                                warn!(
+                                    "fanotify worker queue full; answering event by queue-overflow policy"
+                                );
+                                monitor.expire_one(
+                                    &inner,
+                                    id,
+                                    &pending,
+                                    EventFailure::QueueOverflow,
+                                );
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
+                                unsafe { libc::close(job.dup_fd) };
+                                monitor.expire_one(&inner, id, &pending, EventFailure::WorkerPanic);
+                                fatal = Some("fanotify worker pool disconnected".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Shutdown / fatal exit: every still-pending event gets a
+        // policy answer, never an abandonment.
+        let failure = if fatal.is_some() {
+            EventFailure::WorkerPanic
+        } else {
+            EventFailure::Shutdown
+        };
+        monitor.expire_pending(&inner, true, failure);
+        drop(job_tx);
+        // Workers finish (or discard, if already answered) queued jobs
+        // and exit when the channel drains. Join them on a reaper
+        // thread so a stuck scan cannot block shutdown; their results
+        // are discarded via the claim flag and response writes are
+        // guarded against fd close.
+        if !worker_handles.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("kernlock-fanotify-reaper".to_string())
+                .spawn(move || {
+                    for handle in worker_handles {
+                        let _ = handle.join();
+                    }
+                });
+        }
+        if mountinfo_fd >= 0 {
+            unsafe { libc::close(mountinfo_fd) };
+        }
+        monitor.is_running.store(false, Ordering::SeqCst);
+        if let Some(reason) = fatal {
+            error!("fanotify event loop terminating: {reason}");
+            // A stop() racing a fatal error keeps Stopped if stop
+            // already claimed the terminal state.
+            if !monitor.shared_read().stopped {
+                monitor.set_health(FanotifyMonitorHealth::Failed, Some(reason));
+            }
+        }
+        info!("fanotify kernel permission event loop terminated");
+    }
+
+    /// Remove one pending event from the registry and answer it per
+    /// the failure policy.
+    #[cfg(target_os = "linux")]
+    fn expire_one(
+        &self,
+        inner: &LinuxInner,
+        id: u64,
+        pending: &Arc<PendingEvent>,
+        failure: EventFailure,
+    ) {
+        {
+            let mut registry = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            registry.remove(&id);
+        }
+        let decision = match failure_decision(pending.mode, failure) {
+            FailureDecision::Deny => libc::FAN_DENY,
+            FailureDecision::Allow => libc::FAN_ALLOW,
+        };
+        let (won, write_ok) = Self::respond_pending(inner, pending, decision);
+        if won {
+            self.set_transient_degraded(format!(
+                "permission event answered by {failure:?} failure policy in {:?} mode",
+                pending.mode
+            ));
+            if !write_ok {
+                self.set_transient_degraded(
+                    "failed to write fanotify permission response".to_string(),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_worker(
+        monitor: FanotifyPermissionMonitor,
+        inner: Arc<LinuxInner>,
+        job_rx: Arc<Mutex<std::sync::mpsc::Receiver<ScanJob>>>,
+        vault_dir: PathBuf,
+        rules: Arc<RuleEngine>,
+        on_threat: Arc<dyn Fn(SecurityEvent, ThreatAlert) + Send + Sync>,
+        self_pid: i32,
+    ) {
+        loop {
+            let job = {
+                let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                rx.recv()
+            };
+            let Ok(job) = job else {
+                break; // channel closed and drained
+            };
+            if job.pending.claimed.load(Ordering::SeqCst) {
+                // Already answered by deadline/shutdown policy.
+                unsafe { libc::close(job.dup_fd) };
+                continue;
+            }
+            let deadline = job.pending.deadline;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::evaluate_internal(
+                    job.dup_fd,
+                    job.pid,
+                    self_pid,
+                    job.mask,
+                    &vault_dir,
+                    &job.policy,
+                    &rules,
+                    Some(&inner.cache),
+                    deadline,
+                )
+            }));
+            unsafe { libc::close(job.dup_fd) };
+            let (mut decision, threat, failure) = match outcome {
+                Ok(outcome) => (outcome.decision, outcome.threat, outcome.failure),
+                Err(_) => {
+                    error!("fanotify scan worker panicked; answering by failure policy");
+                    let decision =
+                        match failure_decision(job.policy.mode, EventFailure::WorkerPanic) {
+                            FailureDecision::Deny => libc::FAN_DENY,
+                            FailureDecision::Allow => libc::FAN_ALLOW,
+                        };
+                    (decision, None, Some(EventFailure::WorkerPanic))
+                }
+            };
+            // A scan that finished after its deadline must not allow
+            // in an enforcing mode even if the expirer has not ticked.
+            let mut failure = failure;
+            if failure.is_none()
+                && Instant::now() > deadline
+                && decision == libc::FAN_ALLOW
+                && job.policy.mode != SecurityMode::Audit
+            {
+                decision = libc::FAN_DENY;
+                failure = Some(EventFailure::ScanTimeout);
+            }
+            {
+                let mut registry = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                registry.remove(&job.id);
+            }
+            let (won, write_ok) = Self::respond_pending(&inner, &job.pending, decision);
+            if won {
+                if let Some(failure) = failure {
+                    monitor.set_transient_degraded(format!(
+                        "permission event answered by {failure:?} failure policy in {:?} mode",
+                        job.policy.mode
+                    ));
+                } else {
+                    monitor.clear_transient_degraded();
+                }
+                if !write_ok {
+                    monitor.set_transient_degraded(
+                        "failed to write fanotify permission response".to_string(),
+                    );
+                }
+                if let Some((event, alert)) = threat {
+                    // Callback only for the response that actually
+                    // took effect.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        on_threat(event, alert);
+                    }));
+                }
+            }
+        }
     }
 
     /// System paths whose opens are always allowed without scanning.
@@ -1542,6 +2459,216 @@ impl FanotifyPermissionMonitor {
             || (path.starts_with("/run")
                 && !path.starts_with("/run/user")
                 && !path.starts_with("/run/media"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_identity_key(event_fd: i32, path: &str) -> Option<FileIdentityKey> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(event_fd, &mut stat) } < 0 {
+            return None;
+        }
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return None;
+        }
+        Some(FileIdentityKey {
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+            size: stat.st_size,
+            mtime_sec: stat.st_mtime,
+            mtime_nsec: stat.st_mtime_nsec,
+            ctime_sec: stat.st_ctime,
+            ctime_nsec: stat.st_ctime_nsec,
+            path: path.to_string(),
+        })
+    }
+
+    /// Evaluate one permission event. The threat callback payload is
+    /// returned, not fired, so the caller fires it only if its
+    /// response actually wins the claim race.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_internal(
+        event_fd: i32,
+        event_pid: i32,
+        self_pid: i32,
+        event_mask: u64,
+        vault_dir: &Path,
+        policy: &PolicyConfig,
+        rules: &RuleEngine,
+        cache: Option<&VerdictCache>,
+        deadline: Instant,
+    ) -> EvalOutcome {
+        let allow = EvalOutcome {
+            decision: libc::FAN_ALLOW,
+            threat: None,
+            failure: None,
+        };
+        // 1. Self-exclusion: never block the KernLock daemon itself.
+        if event_pid == self_pid {
+            return allow;
+        }
+        let is_exec = (event_mask & FAN_OPEN_EXEC_PERM) != 0;
+        let fd_path = format!("/proc/self/fd/{event_fd}");
+        let real_path =
+            fs::read_link(&fd_path).unwrap_or_else(|_| PathBuf::from(format!("<fd:{event_fd}>")));
+        let path_str = real_path.to_string_lossy().to_string();
+
+        // 2. Internal / pseudo-filesystems and the quarantine vault.
+        // /run/user and /run/media are NOT skipped (user-writable exec
+        // locations on marked mounts).
+        if real_path.starts_with(vault_dir) || Self::is_allowlisted_system_path(&real_path) {
+            return allow;
+        }
+        // 3. Policy path exclusions.
+        if policy.is_path_excluded(&real_path) {
+            return allow;
+        }
+        // 4. Audit mode observes without blocking.
+        if policy.mode == SecurityMode::Audit {
+            return allow;
+        }
+
+        // 5. Scan the actual opened file object from event_fd (no
+        // TOCTOU path race), through the verdict cache when the file
+        // identity is known.
+        let scan = |fd: i32| -> Result<(ScanVerdict, bool), String> {
+            scan_file_from_fd(fd, &path_str, rules, policy)
+                .map(|res| {
+                    let cacheable = !res.excluded;
+                    (
+                        ScanVerdict {
+                            risk_score: res.risk_score,
+                            is_suspicious: res.is_suspicious,
+                            sha256: res.sha256,
+                            threat_name: res.threat_name,
+                            severity: res.severity,
+                            summary: res.summary,
+                            rule_ids: res.matches.iter().map(|m| m.rule_id.clone()).collect(),
+                        },
+                        cacheable,
+                    )
+                })
+                .map_err(|e| e.to_string())
+        };
+        let verdict_result: Result<ScanVerdict, EventFailure> =
+            match (cache, Self::file_identity_key(event_fd, &path_str)) {
+                (Some(cache), Some(key)) => {
+                    match cache.get_or_scan(&key, deadline, || scan(event_fd)) {
+                        CacheOutcome::Verdict(v) | CacheOutcome::Scanned(v) => Ok(v),
+                        CacheOutcome::Timeout => Err(EventFailure::ScanTimeout),
+                        CacheOutcome::ScanFailed(e) => {
+                            warn!("fanotify fd scan error for {}: {}", path_str, e);
+                            Err(EventFailure::ScanError)
+                        }
+                    }
+                }
+                _ => match scan(event_fd) {
+                    Ok((v, _)) => Ok(v),
+                    Err(e) => {
+                        warn!("fanotify fd scan error for {}: {}", path_str, e);
+                        Err(EventFailure::ScanError)
+                    }
+                },
+            };
+
+        let verdict = match verdict_result {
+            Ok(v) => v,
+            Err(failure) => {
+                // Fail closed in enforcing modes; see module policy.
+                let decision = match failure_decision(policy.mode, failure) {
+                    FailureDecision::Deny => libc::FAN_DENY,
+                    FailureDecision::Allow => libc::FAN_ALLOW,
+                };
+                return EvalOutcome {
+                    decision,
+                    threat: None,
+                    failure: Some(failure),
+                };
+            }
+        };
+
+        // Policy exclusions by hash are re-checked against the cached
+        // verdict's SHA-256 under current policy.
+        if policy.excluded_hashes.contains(&verdict.sha256) {
+            return allow;
+        }
+
+        if verdict.is_suspicious || verdict.risk_score >= policy.auto_quarantine_threshold {
+            let action = if is_exec {
+                "KernelExecutionBlocked"
+            } else {
+                "KernelFileAccessBlocked"
+            };
+            warn!(
+                "fanotify BLOCKED (exec={}): {} (pid: {}, risk: {}, threat: {:?})",
+                is_exec, path_str, event_pid, verdict.risk_score, verdict.threat_name
+            );
+            let title = if is_exec {
+                format!(
+                    "Execution Blocked: {}",
+                    verdict.threat_name.as_deref().unwrap_or("Malicious Binary")
+                )
+            } else {
+                format!(
+                    "File Access Blocked: {}",
+                    verdict.threat_name.as_deref().unwrap_or("Malicious File")
+                )
+            };
+            let category = if is_exec {
+                EventCategory::Process
+            } else {
+                EventCategory::File
+            };
+            let event = SecurityEvent {
+                id: Uuid::new_v4(),
+                timestamp: Utc::now(),
+                category,
+                severity: verdict.severity,
+                title,
+                description: format!(
+                    "Kernel fanotify blocked PID {} from {} file {}",
+                    event_pid,
+                    if is_exec { "executing" } else { "opening" },
+                    path_str
+                ),
+                target: path_str.clone(),
+                risk_score: verdict.risk_score,
+                action_taken: action.to_string(),
+                rule_ids: verdict.rule_ids.clone(),
+                metadata: serde_json::json!({
+                    "pid": event_pid,
+                    "sha256": verdict.sha256,
+                    "threat_name": verdict.threat_name,
+                    "is_exec": is_exec,
+                    "mask": event_mask,
+                }),
+            };
+            let alert = ThreatAlert {
+                id: Uuid::new_v4(),
+                event_id: event.id,
+                timestamp: event.timestamp,
+                severity: verdict.severity,
+                title: event.title.clone(),
+                explanation: verdict.summary.clone(),
+                target: path_str,
+                risk_score: verdict.risk_score,
+                status: AlertStatus::Open,
+                recommended_action: if is_exec {
+                    "Execution was blocked in kernel. Terminate invoking process and quarantine payload."
+                        .to_string()
+                } else {
+                    "Access was blocked in kernel. Quarantine file and review endpoint logs."
+                        .to_string()
+                },
+            };
+            EvalOutcome {
+                decision: libc::FAN_DENY,
+                threat: Some((event, alert)),
+                failure: None,
+            }
+        } else {
+            allow
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1559,147 +2686,82 @@ impl FanotifyPermissionMonitor {
     where
         F: Fn(SecurityEvent, ThreatAlert),
     {
-        // 1. Self-exclusion: Never block KernLock daemon itself
-        if event_pid == self_pid {
-            return libc::FAN_ALLOW;
+        let outcome = Self::evaluate_internal(
+            event_fd,
+            event_pid,
+            self_pid,
+            event_mask,
+            vault_dir,
+            policy,
+            rules,
+            None,
+            Instant::now() + FanotifyMonitorConfig::default().scan_timeout,
+        );
+        if let Some((event, alert)) = outcome.threat {
+            on_threat(event, alert);
         }
-
-        // 2. Identify whether this is an execution attempt (FAN_OPEN_EXEC_PERM) vs normal open (FAN_OPEN_PERM)
-        let is_exec = (event_mask & FAN_OPEN_EXEC_PERM) != 0;
-
-        // 3. Resolve diagnostic path from /proc/self/fd/<fd>
-        let fd_path = format!("/proc/self/fd/{}", event_fd);
-        let real_path =
-            fs::read_link(&fd_path).unwrap_or_else(|_| PathBuf::from(format!("<fd:{event_fd}>")));
-        let path_str = real_path.to_string_lossy().to_string();
-
-        // 4. Skip internal / pseudo-filesystems and quarantine vault.
-        // /run/user (XDG_RUNTIME_DIR) and /run/media (removable media)
-        // are NOT skipped: they are user-writable exec locations and
-        // their mounts are marked, so events there must be evaluated.
-        if real_path.starts_with(vault_dir) || Self::is_allowlisted_system_path(&real_path) {
-            return libc::FAN_ALLOW;
-        }
-
-        // 5. Policy path exclusions
-        if policy.is_path_excluded(&real_path) {
-            return libc::FAN_ALLOW;
-        }
-
-        // 6. In Audit mode, observe without blocking
-        if policy.mode == SecurityMode::Audit {
-            return libc::FAN_ALLOW;
-        }
-
-        // 7. Scan the ACTUAL OPENED FILE OBJECT directly from event_fd (no TOCTOU path races)
-        match scan_file_from_fd(event_fd, &path_str, rules, policy) {
-            Ok(res) => {
-                if res.is_suspicious || res.risk_score >= policy.auto_quarantine_threshold {
-                    let action = if is_exec {
-                        "KernelExecutionBlocked"
-                    } else {
-                        "KernelFileAccessBlocked"
-                    };
-
-                    warn!(
-                        "fanotify BLOCKED (exec={}): {} (pid: {}, risk: {}, threat: {:?})",
-                        is_exec, path_str, event_pid, res.risk_score, res.threat_name
-                    );
-
-                    let title = if is_exec {
-                        format!(
-                            "Execution Blocked: {}",
-                            res.threat_name.as_deref().unwrap_or("Malicious Binary")
-                        )
-                    } else {
-                        format!(
-                            "File Access Blocked: {}",
-                            res.threat_name.as_deref().unwrap_or("Malicious File")
-                        )
-                    };
-
-                    let category = if is_exec {
-                        EventCategory::Process
-                    } else {
-                        EventCategory::File
-                    };
-
-                    let event = SecurityEvent {
-                        id: Uuid::new_v4(),
-                        timestamp: Utc::now(),
-                        category,
-                        severity: res.severity,
-                        title,
-                        description: format!(
-                            "Kernel fanotify blocked PID {} from {} file {}",
-                            event_pid,
-                            if is_exec { "executing" } else { "opening" },
-                            path_str
-                        ),
-                        target: path_str.clone(),
-                        risk_score: res.risk_score,
-                        action_taken: action.to_string(),
-                        rule_ids: res.matches.iter().map(|m| m.rule_id.clone()).collect(),
-                        metadata: serde_json::json!({
-                            "pid": event_pid,
-                            "sha256": res.sha256,
-                            "threat_name": res.threat_name,
-                            "is_exec": is_exec,
-                            "mask": event_mask,
-                        }),
-                    };
-
-                    let alert = ThreatAlert {
-                        id: Uuid::new_v4(),
-                        event_id: event.id,
-                        timestamp: event.timestamp,
-                        severity: res.severity,
-                        title: event.title.clone(),
-                        explanation: res.summary.clone(),
-                        target: path_str,
-                        risk_score: res.risk_score,
-                        status: AlertStatus::Open,
-                        recommended_action: if is_exec {
-                            "Execution was blocked in kernel. Terminate invoking process and quarantine payload."
-                                .to_string()
-                        } else {
-                            "Access was blocked in kernel. Quarantine file and review endpoint logs."
-                                .to_string()
-                        },
-                    };
-
-                    on_threat(event, alert);
-
-                    // Block execution / open in kernel
-                    libc::FAN_DENY
-                } else {
-                    libc::FAN_ALLOW
-                }
-            }
-            Err(e) => {
-                warn!("fanotify fd scan error for {}: {}", path_str, e);
-                // Fail closed in enforcing modes (Protection and
-                // Strict): a scan error must not become an execution
-                // bypass. Audit returns earlier and never reaches here.
-                match failure_decision(policy.mode, EventFailure::ScanError) {
-                    FailureDecision::Deny => libc::FAN_DENY,
-                    FailureDecision::Allow => libc::FAN_ALLOW,
-                }
-            }
-        }
+        outcome.decision
     }
 
+    /// Graceful stop: signal the reader via the wake pipe, join it
+    /// (pending events are answered by shutdown policy inside the
+    /// reader before it exits), and only then close the fanotify fd.
+    /// The fd is never closed under a thread polling/reading it, and
+    /// response writes are serialized against the close, so there is
+    /// no fd-reuse race. Idempotent; safe to call from Drop and from
+    /// a threat callback running on a worker/reader thread.
     pub fn stop(&self) {
-        if self.is_running.swap(false, Ordering::SeqCst) {
-            self.set_health(FanotifyMonitorHealth::Stopped, None);
-            #[cfg(target_os = "linux")]
-            if self.fanotify_fd >= 0 {
+        let already_stopped = {
+            let mut shared = self.shared_write();
+            let was = shared.stopped;
+            shared.stopped = true;
+            was
+        };
+        if already_stopped {
+            return;
+        }
+        self.is_running.store(false, Ordering::SeqCst);
+
+        #[cfg(target_os = "linux")]
+        if let Some(inner) = &self.inner {
+            if !inner.wake_closed.load(Ordering::SeqCst) {
+                let byte = [1u8; 1];
                 unsafe {
-                    libc::close(self.fanotify_fd);
+                    libc::write(
+                        inner.wake_w,
+                        byte.as_ptr() as *const libc::c_void,
+                        byte.len(),
+                    );
                 }
             }
-            info!("fanotify permission monitor stopped");
+            let reader_handle = inner
+                .reader
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let reader_id = *inner.reader_id.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = reader_handle {
+                if reader_id == Some(std::thread::current().id()) {
+                    // Called from the reader itself: it will exit the
+                    // loop, answer pending events, and the fd close
+                    // below is guarded against in-flight responses.
+                    drop(handle);
+                } else {
+                    let _ = handle.join();
+                }
+            }
+            inner.close_fanotify_fd();
+            inner.close_wake_pipe();
         }
+
+        // Preserve a fatal Failed terminal state; otherwise Stopped.
+        if self.health() != FanotifyMonitorHealth::Failed {
+            self.set_health(FanotifyMonitorHealth::Stopped, None);
+        } else {
+            let reason = self.health_reason();
+            Self::mirror_global(FanotifyMonitorHealth::Failed, reason);
+        }
+        info!("fanotify permission monitor stopped");
     }
 
     pub fn new_mock(health: FanotifyMonitorHealth, is_running: bool) -> Self {
@@ -1713,23 +2775,27 @@ impl FanotifyPermissionMonitor {
         unmonitored_mounts: Vec<String>,
     ) -> Self {
         let health_reason = unmonitored_mounts_reason(&unmonitored_mounts);
+        let mut shared = MonitorShared::new();
+        shared.health = health;
+        shared.reason = health_reason;
+        shared.monitored_mounts = monitored_mounts;
+        shared.unmonitored_mounts = unmonitored_mounts;
+        shared.started_once = is_running;
         Self {
-            #[cfg(target_os = "linux")]
-            fanotify_fd: -1,
-            health: Arc::new(RwLock::new(health)),
-            health_reason: Arc::new(RwLock::new(health_reason)),
+            shared: Arc::new(RwLock::new(shared)),
             is_running: Arc::new(AtomicBool::new(is_running)),
-            exec_blocking_supported: Arc::new(AtomicBool::new(true)),
-            monitored_mounts: Arc::new(RwLock::new(monitored_mounts)),
-            unmonitored_mounts: Arc::new(RwLock::new(unmonitored_mounts)),
-            excluded_mounts: Arc::new(RwLock::new(Vec::new())),
+            owner: true,
+            #[cfg(target_os = "linux")]
+            inner: None,
         }
     }
 }
 
 impl Drop for FanotifyPermissionMonitor {
     fn drop(&mut self) {
-        self.stop();
+        if self.owner {
+            self.stop();
+        }
     }
 }
 
@@ -2233,5 +3299,121 @@ garbage line
         assert!(matches!(out, CacheOutcome::Verdict(v) if v.risk_score == 7));
         assert!(matches!(owner.join().unwrap(), CacheOutcome::Scanned(_)));
         assert_eq!(scans.load(Ordering::SeqCst), 1, "one scan for three opens");
+    }
+}
+
+/// Simulation tests for coverage health transitions (no kernel):
+/// Degraded while any selected mount is unmarked, recovery to Running
+/// when coverage is restored, overflow Degraded until resync.
+#[cfg(test)]
+mod coverage_transition_tests {
+    use super::*;
+
+    fn entry(mountpoint: &str, dev: &str) -> MountEntry {
+        MountEntry {
+            source: "tmpfs".to_string(),
+            mountpoint: mountpoint.to_string(),
+            fstype: "tmpfs".to_string(),
+            options: String::new(),
+            mount_id: None,
+            dev: Some(dev.to_string()),
+            root: Some("/".to_string()),
+        }
+    }
+
+    #[test]
+    fn degraded_while_unmarked_recovers_when_coverage_restored() {
+        let mut shared = MonitorShared::new();
+        shared.whole_system = true;
+        shared.started_once = true;
+        let root = entry("/", "8:2");
+        let usb = entry("/media/user/USB", "8:33");
+        shared.marked.insert(root.identity(), root);
+        shared.sync_mount_lists();
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Running);
+
+        // Hot-plugged mount appears but cannot be marked yet.
+        shared.unmarked.insert(
+            usb.identity(),
+            (usb.clone(), "fanotify_mark failed: EPERM".into()),
+        );
+        shared.sync_mount_lists();
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Degraded);
+        assert!(shared
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("/media/user/USB"));
+
+        // Mark succeeds on reconcile retry: back to Running.
+        shared.unmarked.remove(&usb.identity());
+        shared.marked.insert(usb.identity(), usb.clone());
+        shared.sync_mount_lists();
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Running);
+        assert!(shared.reason.is_none());
+
+        // Unmount removes tracking; still Running with full coverage
+        // of what remains.
+        shared.marked.remove(&usb.identity());
+        shared.sync_mount_lists();
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Running);
+        assert_eq!(shared.monitored_mounts.len(), 1);
+    }
+
+    #[test]
+    fn overflow_degraded_until_resync_then_recovers() {
+        let mut shared = MonitorShared::new();
+        shared.whole_system = true;
+        shared.started_once = true;
+        let root = entry("/", "8:2");
+        shared.marked.insert(root.identity(), root);
+        shared.sync_mount_lists();
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Running);
+
+        shared.overflow_count += 1;
+        shared.overflow_pending_resync = true;
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Degraded);
+        assert!(shared.reason.as_deref().unwrap().contains("overflow"));
+
+        // Successful resync (marks re-verified) recovers without
+        // restart; the overflow stays counted.
+        shared.overflow_pending_resync = false;
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Running);
+        assert_eq!(shared.overflow_count, 1);
+    }
+
+    #[test]
+    fn transient_and_exec_unsupported_degrade_never_running() {
+        let mut shared = MonitorShared::new();
+        shared.whole_system = true;
+        shared.started_once = true;
+        shared.transient_degraded = Some("queue overflow policy".into());
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Degraded);
+        shared.transient_degraded = None;
+        shared.exec_supported = false;
+        shared.refresh(true);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Degraded);
+        // Not running + full coverage = Initialized, not Running.
+        shared.exec_supported = true;
+        shared.refresh(false);
+        assert_eq!(shared.health, FanotifyMonitorHealth::Initialized);
+    }
+
+    #[test]
+    fn mock_stop_is_idempotent_and_terminal() {
+        let monitor = FanotifyPermissionMonitor::new_mock(FanotifyMonitorHealth::Running, true);
+        monitor.stop();
+        assert_eq!(monitor.health(), FanotifyMonitorHealth::Stopped);
+        assert!(!monitor.is_running());
+        monitor.stop();
+        assert_eq!(monitor.health(), FanotifyMonitorHealth::Stopped);
     }
 }
