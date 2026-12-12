@@ -26,3 +26,4 @@ quarantine/
 Thumbs.db
 .vscode/
 .idea/
+msbuild.log

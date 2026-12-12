@@ -8,7 +8,13 @@
 #>
 
 [CmdletBinding()]
-param ()
+param (
+    # Also delete the persisted driver configuration
+    # (Parameters\StrictMode/DaemonImagePath/DaemonServiceSid).
+    # By default it is retained so a reinstall/reload keeps the same
+    # Strict mode and daemon identity pinning.
+    [switch]$RemoveConfig
+)
 
 $ErrorActionPreference = "Continue"
 
@@ -27,5 +33,12 @@ sc.exe stop KernLockFilter 2>&1 | Out-Null
 # 3. Delete the service
 Write-Host "[3/3] Deleting KernLockFilter service..." -ForegroundColor Yellow
 sc.exe delete KernLockFilter 2>&1 | Out-Null
+
+if ($RemoveConfig) {
+    Remove-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\KernLockFilter\Parameters" -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Persisted driver configuration removed." -ForegroundColor Yellow
+} else {
+    Write-Host "Persisted driver configuration retained (use -RemoveConfig to delete it)." -ForegroundColor Yellow
+}
 
 Write-Host "SUCCESS: KernLockFilter uninstalled successfully." -ForegroundColor Green

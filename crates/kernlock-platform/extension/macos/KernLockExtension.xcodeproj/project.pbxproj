@@ -173,6 +173,8 @@
 				CODE_SIGN_ENTITLEMENTS = "com.kernlock.security.dext/kernlock.entitlements";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = ""; /* REPLACE_WITH_TEAM_ID: real Apple Team ID required; package-macos.sh overrides */
+				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = "com.kernlock.security.dext/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -193,6 +195,8 @@
 				CODE_SIGN_ENTITLEMENTS = "com.kernlock.security.dext/kernlock.entitlements";
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
+				DEVELOPMENT_TEAM = ""; /* REPLACE_WITH_TEAM_ID: real Apple Team ID required; package-macos.sh overrides */
+				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = "com.kernlock.security.dext/Info.plist";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
