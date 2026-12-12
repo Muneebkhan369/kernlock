@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AlertStatus,
   CommandAnalysisResult,
+  DefinitionStatus,
   DetectionRuleDef,
   FileScanResult,
   PersistenceEntry,
@@ -163,6 +164,8 @@ export const api = {
       body: JSON.stringify(policy),
     }),
   getRules: () => request<DetectionRuleDef[]>("/api/rules"),
+  getDefinitionsStatus: () =>
+    request<DefinitionStatus>("/api/definitions/status"),
   getReport: () => request<SecurityReport>("/api/report"),
   getReportMarkdown: () => requestText("/api/report/markdown"),
 };

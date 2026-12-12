@@ -87,17 +87,41 @@ KernLockPortConnectNotify (
     )
 {
     UNREFERENCED_PARAMETER(ServerPortCookie);
-    UNREFERENCED_PARAMETER(ConnectionPortCookie);
 
-    if (ConnectionContext != NULL && SizeOfContext >= sizeof(KERNLOCK_PORT_CONTEXT)) {
+    /* Reject NULL/short/invalid contexts WITHOUT touching g_StrictMode.
+     * Previously every such case reset Strict mode to 0 (fail-open) and
+     * a health probe (StrictMode=0) reset a live Strict connection. */
+    if (ConnectionContext == NULL || SizeOfContext < sizeof(KERNLOCK_PORT_CONTEXT)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    {
         PKERNLOCK_PORT_CONTEXT ctx = (PKERNLOCK_PORT_CONTEXT)ConnectionContext;
-        if (ctx->Version == 1) {
+        if (ctx->Version == KERNLOCK_PORT_CONTEXT_VERSION) {
+            if (ctx->ConnectionKind == KERNLOCK_CONNECTION_PROBE) {
+                /* Probe: observe only. Do not replace g_ClientPort, do
+                 * not change g_StrictMode. Mark the connection so
+                 * DisconnectNotify can ignore it. */
+                if (ConnectionPortCookie != NULL) {
+                    *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PROBE;
+                }
+                return STATUS_SUCCESS;
+            }
+            if (ctx->ConnectionKind != KERNLOCK_CONNECTION_PRODUCTION) {
+                return STATUS_INVALID_PARAMETER;
+            }
             g_StrictMode = (ctx->StrictMode != 0) ? 1 : 0;
+            if (ConnectionPortCookie != NULL) {
+                *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PRODUCTION;
+            }
+        } else if (ctx->Version == KERNLOCK_PORT_CONTEXT_VERSION_LEGACY) {
+            /* Legacy v1 production connection (no kind field). */
+            g_StrictMode = (ctx->StrictMode != 0) ? 1 : 0;
+            if (ConnectionPortCookie != NULL) {
+                *ConnectionPortCookie = (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PRODUCTION;
+            }
         } else {
-            g_StrictMode = 0;
+            return STATUS_INVALID_PARAMETER;
         }
-    } else {
-        g_StrictMode = 0;
     }
 
     g_ClientPort = ClientPort;
@@ -136,11 +160,21 @@ KernLockPortDisconnectNotify (
     _In_opt_ PVOID ConnectionCookie
     )
 {
-    UNREFERENCED_PARAMETER(ConnectionCookie);
+    /* Probe connections never owned g_ClientPort; ignoring their
+     * disconnect prevents a probe from clearing the production client
+     * (previously the probe overwrote g_ClientPort, then its disconnect
+     * closed it, leaving the driver believing no client was connected
+     * while the production daemon was still waiting for messages). */
+    if (ConnectionCookie == (PVOID)(ULONG_PTR)KERNLOCK_CONNECTION_PROBE) {
+        return;
+    }
     if (g_ClientPort != NULL) {
         FltCloseClientPort(g_FilterHandle, &g_ClientPort);
         g_ClientPort = NULL;
     }
+    /* g_StrictMode is intentionally left unchanged on disconnect so a
+     * disconnected Strict-mode driver still fails closed (see the
+     * g_ClientPort == NULL checks in the pre-operation callbacks). */
 }
 
 FLT_PREOP_CALLBACK_STATUS

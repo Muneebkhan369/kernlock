@@ -84,6 +84,20 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
                             monitor_health
                         )),
                     )
+                } else if !fanotify_probe.unmonitored_mounts.is_empty() {
+                    // Monitor is running but the probe could not mark some
+                    // selected mounts: binaries there execute unblocked, so
+                    // this is degraded coverage, not full protection.
+                    (
+                        requested_mode,
+                        Some(format!(
+                            "Kernel execution blocking is degraded: {}",
+                            crate::fanotify::unmonitored_mounts_reason(
+                                &fanotify_probe.unmonitored_mounts
+                            )
+                            .unwrap_or_default()
+                        )),
+                    )
                 } else {
                     (requested_mode, None)
                 }
@@ -92,7 +106,15 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
 
         let fanotify_active_str = match monitor_health {
             crate::fanotify::FanotifyMonitorHealth::Running => {
-                if fanotify_probe.exec_blocking_available {
+                if !fanotify_probe.unmonitored_mounts.is_empty() {
+                    format!(
+                        "Degraded ({})",
+                        crate::fanotify::unmonitored_mounts_reason(
+                            &fanotify_probe.unmonitored_mounts
+                        )
+                        .unwrap_or_default()
+                    )
+                } else if fanotify_probe.exec_blocking_available {
                     match requested_mode {
                         SecurityMode::Audit => {
                             "Standby (Audit mode active, observing permissions)".to_string()
@@ -173,7 +195,7 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
                 enforcement_available: fanotify_probe.exec_blocking_available,
                 active_mode: fanotify_active_str,
                 details: format!(
-                    "Kernel execution blocking (health: {:?}{}). Monitored mounts: {}. Unmonitored mounts: {}. Status: {}",
+                    "Kernel execution blocking (health: {:?}{}). Monitored mounts: {}. Unmonitored mounts: {}. Excluded pseudo/system mounts: {}. Status: {}",
                     monitor_health,
                     monitor_reason
                         .as_ref()
@@ -188,6 +210,11 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
                         "None".to_string()
                     } else {
                         fanotify_probe.unmonitored_mounts.join(", ")
+                    },
+                    if fanotify_probe.excluded_mounts.is_empty() {
+                        "None".to_string()
+                    } else {
+                        fanotify_probe.excluded_mounts.join(", ")
                     },
                     fanotify_probe.details
                 ),
@@ -261,7 +288,13 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
                 Some("Kernel permission monitor is stopped".to_string()),
             ),
             crate::fanotify::FanotifyMonitorHealth::Running => {
-                if requested_mode == SecurityMode::Audit {
+                if !probe.unmonitored_mounts.is_empty() {
+                    (
+                        "Degraded".to_string(),
+                        "Degraded".to_string(),
+                        crate::fanotify::unmonitored_mounts_reason(&probe.unmonitored_mounts),
+                    )
+                } else if requested_mode == SecurityMode::Audit {
                     (
                         "Degraded".to_string(),
                         "Running".to_string(),

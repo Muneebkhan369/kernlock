@@ -83,7 +83,12 @@ impl KernLockEngine {
         match storage.load_threat_bundle() {
             Ok(Some(persisted_bundle)) => {
                 let mut is_valid = false;
-                let current_trusted = trusted_keys.read().unwrap();
+                // Recover a poisoned lock instead of panicking at startup:
+                // a poisoned RwLock only means a previous holder panicked;
+                // the stored trusted-key set is still readable and safe to use.
+                let current_trusted = trusted_keys
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for trusted in current_trusted.iter() {
                     if persisted_bundle.verify_with_hex_key(trusted).is_ok() {
                         is_valid = true;
@@ -316,6 +321,25 @@ impl KernLockEngine {
         }
     }
 
+    pub fn fanotify_health_reason(&self) -> Option<String> {
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            guard.as_ref().and_then(|m| m.health_reason())
+        } else {
+            None
+        }
+    }
+
+    pub fn fanotify_unmonitored_mounts(&self) -> Vec<String> {
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            guard
+                .as_ref()
+                .map(|m| m.unmonitored_mounts())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn inject_fanotify_monitor_for_testing(
         &self,
         monitor: kernlock_platform::fanotify::FanotifyPermissionMonitor,
@@ -359,15 +383,28 @@ impl KernLockEngine {
                 );
             }
 
-            // 2. Queue overflow / degraded state: MUST NEVER report Active!
+            // 2. Degraded state (queue overflow, unmarked mounts, no exec
+            // blocking): MUST NEVER report Active!
             if f_health == kernlock_platform::fanotify::FanotifyMonitorHealth::Degraded {
                 return (
                     "Degraded".to_string(),
                     "Degraded".to_string(),
-                    Some(
+                    Some(self.fanotify_health_reason().unwrap_or_else(|| {
                         "Kernel event queue overflowed: some events were dropped; enforcement degraded"
-                            .to_string(),
-                    ),
+                            .to_string()
+                    })),
+                );
+            }
+
+            // 2b. Running loop but incomplete mount coverage: binaries on
+            // unmarked mounts execute unblocked, so never Active even if
+            // health somehow says Running.
+            let unmonitored_mounts = self.fanotify_unmonitored_mounts();
+            if fanotify_active && !unmonitored_mounts.is_empty() {
+                return (
+                    "Degraded".to_string(),
+                    "Degraded".to_string(),
+                    kernlock_platform::fanotify::unmonitored_mounts_reason(&unmonitored_mounts),
                 );
             }
 
@@ -594,11 +631,20 @@ impl KernLockEngine {
 
         tokio::spawn(async move {
             let primary_dir = Path::new("/var/run/kernlock");
-            let sock_path = if std::fs::create_dir_all(primary_dir).is_ok() {
-                primary_dir.join("kernlock.sock")
+            let (sock_path, used_fallback) = if std::fs::create_dir_all(primary_dir).is_ok() {
+                (primary_dir.join("kernlock.sock"), false)
             } else {
-                fallback_path
+                // Native clients try /var/run/kernlock first, then
+                // $KERNLOCK_SOCKET_PATH, then this fallback path (see
+                // extension/macos/main.c connect_daemon_socket). Log it
+                // explicitly so a split-path misconfiguration is visible.
+                warn!(
+                    "Cannot create /var/run/kernlock; Unix socket falls back to {}. Native clients must use KERNLOCK_SOCKET_PATH or the data-dir fallback.",
+                    fallback_path.display()
+                );
+                (fallback_path.clone(), true)
             };
+            let _ = used_fallback;
 
             if sock_path.exists() {
                 let _ = std::fs::remove_file(&sock_path);
@@ -702,17 +748,54 @@ impl KernLockEngine {
                                         let _ = writer.write_all(resp.as_bytes()).await;
                                         let _ = writer.flush().await;
                                     } else if action == Some("heartbeat") {
-                                        let client = val
-                                            .get("client")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("endpoint_security");
-                                        let pid =
-                                            val.get("pid").and_then(|v| v.as_i64()).unwrap_or(0)
-                                                as i32;
-                                        let status = val
-                                            .get("status")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("active");
+                                        // Hardened heartbeat: no defaults.
+                                        // A missing client/status or pid<=0
+                                        // must NOT flip the client to Active
+                                        // — previously any local process could
+                                        // send {"action":"heartbeat"} and
+                                        // fabricate Active/enforcing. The pid
+                                        // must also be a live process.
+                                        let client =
+                                            match val.get("client").and_then(|v| v.as_str()) {
+                                                Some(c) => c,
+                                                None => {
+                                                    warn!(
+                                                    "Rejected heartbeat with missing client field"
+                                                );
+                                                    continue;
+                                                }
+                                            };
+                                        let pid = match val.get("pid").and_then(|v| v.as_i64()) {
+                                            Some(p) if p > 0 && p <= i32::MAX as i64 => p as i32,
+                                            _ => {
+                                                warn!(
+                                                    "Rejected heartbeat with missing/invalid pid"
+                                                );
+                                                continue;
+                                            }
+                                        };
+                                        let status =
+                                            match val.get("status").and_then(|v| v.as_str()) {
+                                                Some(s) => s,
+                                                None => {
+                                                    warn!(
+                                                    "Rejected heartbeat with missing status field"
+                                                );
+                                                    continue;
+                                                }
+                                            };
+                                        // Liveness check: kill(pid, 0) == 0
+                                        // means the process exists (no signal
+                                        // sent). A dead/fabricated pid is
+                                        // rejected instead of recorded.
+                                        let pid_alive = unsafe { libc::kill(pid, 0) } == 0;
+                                        if !pid_alive {
+                                            warn!(
+                                                "Rejected heartbeat for non-existent pid {}",
+                                                pid
+                                            );
+                                            continue;
+                                        }
                                         eng.provider.record_heartbeat(client, pid, status);
                                         let _ = writer
                                             .write_all(
@@ -760,6 +843,7 @@ impl KernLockEngine {
     }
 
     pub fn update_policy(&self, mut policy: PolicyConfig) -> Result<PolicyConfig> {
+        policy.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
         policy.updated_at = Utc::now();
         self.storage.save_policy(&policy)?;
         self.record_system_event(

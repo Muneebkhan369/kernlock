@@ -101,10 +101,9 @@ pub fn aggregate_score(matches: &[RuleMatch]) -> u32 {
 }
 
 pub fn is_path_excluded(path: &str, policy: &PolicyConfig) -> bool {
-    policy
-        .excluded_paths
-        .iter()
-        .any(|excl| !excl.is_empty() && path.starts_with(excl))
+    // Single implementation lives on PolicyConfig (component-boundary
+    // match); do not duplicate the prefix logic here.
+    policy.is_path_excluded(path)
 }
 
 /// Statically analyzes a shell command or script string without executing it.

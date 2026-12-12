@@ -229,3 +229,42 @@ fn streaming_scanner_detects_signature_deep_in_large_file_past_512kb() {
     assert!(res.is_suspicious);
     assert!(res.matches.iter().any(|m| m.rule_id == "KL-SIG-EICAR"));
 }
+
+#[test]
+fn exclusion_uses_component_boundary_not_prefix() {
+    let policy = PolicyConfig {
+        excluded_paths: vec!["/tmp".to_string()],
+        ..PolicyConfig::default()
+    };
+    assert!(policy.is_path_excluded("/tmp/x.sh"));
+    assert!(policy.is_path_excluded("/tmp"));
+    // Previously a naive starts_with match excluded this unrelated path.
+    assert!(!policy.is_path_excluded("/tmp-evil/x.sh"));
+    assert!(!policy.is_path_excluded("/tmp2/x.sh"));
+    assert!(kernlock_core::is_path_excluded("/tmp/a", &policy));
+    assert!(!kernlock_core::is_path_excluded("/tmp-evil/a", &policy));
+}
+
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn policy_validate_rejects_neutering_values() {
+    let mut policy = PolicyConfig::default();
+    assert!(policy.validate().is_ok());
+
+    policy.auto_quarantine_threshold = 0;
+    assert!(policy.validate().is_err());
+    policy.auto_quarantine_threshold = 101;
+    assert!(policy.validate().is_err());
+    policy.auto_quarantine_threshold = 85;
+
+    policy.max_scan_file_size_mb = 0;
+    assert!(policy.validate().is_err());
+    policy.max_scan_file_size_mb = 100;
+
+    policy.watch_paths = vec!["relative/path".to_string()];
+    assert!(policy.validate().is_err());
+    policy.watch_paths = vec![];
+
+    policy.excluded_hashes = vec!["not-a-sha256".to_string()];
+    assert!(policy.validate().is_err());
+}

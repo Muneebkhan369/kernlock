@@ -1484,6 +1484,15 @@ fn test_14_fcntl_flags_validation() {
 
 #[test]
 fn test_15_recovery_deleting_staging_read_permission_denied() {
+    // Permission bits do not deny root (uid 0 bypasses 0o000), so this
+    // test cannot observe a read failure when run as root. Skipping
+    // here is an environment limitation, not a weakened assertion:
+    // the same test runs in CI as a non-root user.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIP test_15: running as root; 0o000 does not deny reads to uid 0");
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let storage = Storage::open_in_memory().unwrap();
     let vault_dir = tmp.path().join("vault");
@@ -1540,6 +1549,13 @@ fn test_15_recovery_deleting_staging_read_permission_denied() {
 
 #[test]
 fn test_16_recovery_kernlock_staging_read_permission_denied() {
+    // See test_15: permission bits do not deny root, so the read
+    // failure this test asserts cannot occur when run as uid 0.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIP test_16: running as root; 0o000 does not deny reads to uid 0");
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let storage = Storage::open_in_memory().unwrap();
     let vault_dir = tmp.path().join("vault");
@@ -1684,5 +1700,73 @@ fn test_windows_regular_file_cross_fs_copy() {
     assert!(
         !src.exists(),
         "Source must be unlinked after successful copy"
+    );
+}
+
+#[test]
+fn restore_and_delete_refuse_vault_path_outside_vault() {
+    use kernlock_core::QuarantineRecord;
+    let tmp = TempDir::new().unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let vault_dir = tmp.path().join("vault");
+    let qm = QuarantineManager::new(&vault_dir, storage.clone()).unwrap();
+
+    // Victim file outside the vault; a tampered DB record points at it.
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"do not touch").unwrap();
+    let rec = QuarantineRecord {
+        id: uuid::Uuid::new_v4(),
+        original_path: tmp.path().join("orig.txt").to_string_lossy().to_string(),
+        vault_path: victim.to_string_lossy().to_string(),
+        sha256: "0".repeat(64),
+        original_mode: 0o600,
+        size_bytes: 12,
+        reason: "tampered record".to_string(),
+        quarantined_at: chrono::Utc::now(),
+        restored_at: None,
+        status: kernlock_core::QuarantineStatus::Quarantined,
+    };
+    storage.insert_quarantine(&rec).unwrap();
+
+    // Delete must refuse and leave the victim (and the record) untouched.
+    assert!(qm.delete_permanently(rec.id).is_err());
+    assert!(victim.exists());
+    assert_eq!(
+        storage.get_quarantine(rec.id).unwrap().status,
+        kernlock_core::QuarantineStatus::Quarantined
+    );
+    // Restore must refuse the same way.
+    assert!(qm.restore_file(rec.id).is_err());
+    assert!(victim.exists());
+}
+
+#[test]
+fn restore_refuses_symlinked_parent_directory() {
+    let tmp = TempDir::new().unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let vault_dir = tmp.path().join("vault");
+    let qm = QuarantineManager::new(&vault_dir, storage.clone()).unwrap();
+
+    let subdir = tmp.path().join("a").join("b");
+    fs::create_dir_all(&subdir).unwrap();
+    let target = subdir.join("evil.sh");
+    fs::write(&target, b"#!/bin/sh\necho hi\n").unwrap();
+    let rec = qm.quarantine_file(&target, "test threat").unwrap();
+    assert!(!target.exists());
+
+    // Swap the parent component for a symlink after quarantine.
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::remove_dir_all(tmp.path().join("a")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, tmp.path().join("a")).unwrap();
+
+    assert!(qm.restore_file(rec.id).is_err());
+    // Vault copy preserved, nothing written through the symlink.
+    assert!(Path::new(&rec.vault_path).exists());
+    assert!(!elsewhere.join("b").join("evil.sh").exists());
+    assert_eq!(
+        storage.get_quarantine(rec.id).unwrap().status,
+        kernlock_core::QuarantineStatus::Quarantined
     );
 }

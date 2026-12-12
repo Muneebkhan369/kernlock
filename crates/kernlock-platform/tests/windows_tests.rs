@@ -1,13 +1,43 @@
 use kernlock_core::SecurityMode;
 use kernlock_platform::{
     windows::{
-        ExecutionRequestMessage, ExecutionVerdict, MinifilterClient, MinifilterMessageHeader,
-        WindowsSecurityProvider, FILTER_PORT_NAME, FLT_PREOP_COMPLETE,
-        FLT_PREOP_SUCCESS_NO_CALLBACK, KERNLOCK_FILTER_ALTITUDE, STATUS_ACCESS_DENIED,
+        ExecutionRequestMessage, ExecutionVerdict, KernlockPortContext, MinifilterClient,
+        MinifilterMessageHeader, WindowsSecurityProvider, FILTER_PORT_NAME, FLT_PREOP_COMPLETE,
+        FLT_PREOP_SUCCESS_NO_CALLBACK, KERNLOCK_CONNECTION_PROBE, KERNLOCK_CONNECTION_PRODUCTION,
+        KERNLOCK_FILTER_ALTITUDE, KERNLOCK_PORT_CONTEXT_VERSION, STATUS_ACCESS_DENIED,
         STATUS_SUCCESS,
     },
     PlatformSecurityProvider,
 };
+
+#[test]
+fn test_port_context_protocol_v2_layout_and_probe_isolation() {
+    // Must match KERNLOCK_PORT_CONTEXT in kernlock_filter.h exactly:
+    // 4 x u32, 16 bytes, same field order (version, strict_mode, kind, reserved).
+    assert_eq!(std::mem::size_of::<KernlockPortContext>(), 16);
+    assert_eq!(KERNLOCK_PORT_CONTEXT_VERSION, 2);
+    assert_ne!(KERNLOCK_CONNECTION_PROBE, KERNLOCK_CONNECTION_PRODUCTION);
+
+    let probe = KernlockPortContext {
+        version: KERNLOCK_PORT_CONTEXT_VERSION,
+        strict_mode: 0,
+        connection_kind: KERNLOCK_CONNECTION_PROBE,
+        reserved: 0,
+    };
+    let production = KernlockPortContext {
+        version: KERNLOCK_PORT_CONTEXT_VERSION,
+        strict_mode: 1,
+        connection_kind: KERNLOCK_CONNECTION_PRODUCTION,
+        reserved: 0,
+    };
+    // A probe is distinguishable from a production connection by kind
+    // alone, so the driver can ignore it for StrictMode/client-port
+    // ownership instead of resetting a live Strict-mode connection.
+    assert_ne!(probe.connection_kind, production.connection_kind);
+    assert_eq!(probe.version, production.version);
+    assert_eq!(production.strict_mode, 1);
+    assert_eq!(probe.strict_mode, 0);
+}
 
 #[test]
 fn test_windows_provider_never_claims_kernel_blocking_without_driver() {

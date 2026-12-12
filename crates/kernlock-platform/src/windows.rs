@@ -52,11 +52,22 @@ pub enum ExecutionVerdict {
     Audit = 2,
 }
 
+/// Port connection context protocol — must match `KERNLOCK_PORT_CONTEXT`
+/// in `kernlock_filter.h` (16 bytes, 4×u32, same field order).
+/// Version 2 adds `connection_kind`: 0 = production, 1 = health probe.
+/// A probe must never reset a live connection's Strict mode or replace
+/// its client port — the driver ignores probes for both (see
+/// `KernLockPortConnectNotify`). Version 1 is legacy production-only.
+pub const KERNLOCK_PORT_CONTEXT_VERSION: u32 = 2;
+pub const KERNLOCK_CONNECTION_PRODUCTION: u32 = 0;
+pub const KERNLOCK_CONNECTION_PROBE: u32 = 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernlockPortContext {
     pub version: u32,
     pub strict_mode: u32,
+    pub connection_kind: u32,
     pub reserved: u32,
 }
 
@@ -300,12 +311,16 @@ impl MinifilterClient {
                 return MinifilterDriverStatus::Connected;
             }
 
-            // Attempt a temporary non-blocking probe connection with versioned context
+            // Attempt a temporary non-blocking probe connection with versioned context.
+            // Kind=probe: the driver must ignore it for StrictMode and
+            // client-port ownership, so probing cannot reset a live
+            // Strict-mode production connection.
             let port_name_wide: Vec<u16> = FILTER_PORT_NAME.encode_utf16().chain(Some(0)).collect();
             let mut h_port: flt_ffi::HANDLE = std::ptr::null_mut();
             let probe_ctx = KernlockPortContext {
-                version: 1,
+                version: KERNLOCK_PORT_CONTEXT_VERSION,
                 strict_mode: 0,
+                connection_kind: KERNLOCK_CONNECTION_PROBE,
                 reserved: 0,
             };
 
@@ -761,12 +776,13 @@ impl MinifilterClient {
                     let mut h_port: flt_ffi::HANDLE = std::ptr::null_mut();
                     let current_policy = get_policy();
                     let connect_ctx = KernlockPortContext {
-                        version: 1,
+                        version: KERNLOCK_PORT_CONTEXT_VERSION,
                         strict_mode: if current_policy.mode == SecurityMode::Strict {
                             1
                         } else {
                             0
                         },
+                        connection_kind: KERNLOCK_CONNECTION_PRODUCTION,
                         reserved: 0,
                     };
 
@@ -824,15 +840,16 @@ impl MinifilterClient {
                             break;
                         }
 
-                        // Validate message ID integrity
-                        let header_msg_id = msg.data.header.message_id;
-                        if header_msg_id != msg.message_id {
-                            tracing::warn!(
-                                "Packet ID mismatch: header {} != message {}",
-                                header_msg_id,
-                                msg.message_id
-                            );
-                        }
+                        // Do NOT compare msg.data.header.message_id with
+                        // msg.message_id: they are different namespaces —
+                        // the driver's own InterlockedIncrement counter vs
+                        // Filter Manager's outer message ID — so a
+                        // comparison here always warns and proves nothing.
+                        // Integrity is enforced by the driver, which
+                        // checks the reply's inner MessageId against the
+                        // request it sent (kernlock_filter.c), and by
+                        // evaluate_request, which echoes the inner ID.
+                        let _ = msg.data.header.message_id;
 
                         let policy = get_policy();
                         // Dynamic policy sync: update driver if mode changed after initial handshake
