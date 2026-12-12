@@ -99,6 +99,25 @@ export interface PolicyConfig {
   updated_at: string;
 }
 
+export interface ProviderHealth {
+  provider: string;
+  state: string;
+  reason: string | null;
+  checked_at: string | null;
+  last_event_at: string | null;
+  last_verdict: string | null;
+  monitored_mounts: string[];
+  unmonitored_mounts: string[];
+  overflow_count: number | null;
+  worker_count: number | null;
+  driver_loaded: boolean | null;
+  authorized_connection: boolean | null;
+  strict_acked: boolean | null;
+  activation_state: string | null;
+  entitlement_available: boolean | null;
+  heartbeat_age_secs: number | null;
+}
+
 export interface SystemStatus {
   capabilities: PlatformCapabilities;
   policy: PolicyConfig;
@@ -110,6 +129,8 @@ export interface SystemStatus {
   state_reason?: string | null;
   platform_name?: string;
   enforcement_mechanism?: string;
+  provider_health?: ProviderHealth;
+  version?: string;
 }
 
 export interface ProcessInfo {

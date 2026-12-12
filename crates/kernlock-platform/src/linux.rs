@@ -326,6 +326,15 @@ impl PlatformSecurityProvider for LinuxSecurityProvider {
         };
 
         PlatformRuntimeStatus {
+            provider_health: kernlock_core::ProviderHealth {
+                provider: "linux_fanotify".to_string(),
+                state: protection_state.clone(),
+                reason: state_reason.clone(),
+                checked_at: Some(chrono::Utc::now()),
+                monitored_mounts: probe.monitored_mounts.clone(),
+                unmonitored_mounts: probe.unmonitored_mounts.clone(),
+                ..Default::default()
+            },
             protection_state,
             monitor_health,
             state_reason,

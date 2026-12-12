@@ -22,6 +22,22 @@ pub trait PlatformSecurityProvider: Send + Sync {
     fn probe_capabilities(&self, requested_mode: SecurityMode) -> PlatformCapabilities;
     fn runtime_enforcement_status(&self, requested_mode: SecurityMode) -> PlatformRuntimeStatus;
     fn record_heartbeat(&self, _client: &str, _pid: i32, _status: &str) {}
+    /// Shared Windows production client (clone shares connection state).
+    /// Engine must use this, not a fresh client, or provider health can
+    /// never observe the production loop (probe-only fake Active).
+    fn minifilter_client(&self) -> Option<windows::MinifilterClient> {
+        None
+    }
+    /// Detailed native-client heartbeat (subscription state, last-event
+    /// age, extension version). Default falls back to the legacy
+    /// fields; the macOS provider overrides it with full validation.
+    fn record_heartbeat_detailed(
+        &self,
+        heartbeat: &macos::NativeHeartbeat,
+    ) -> Result<(), &'static str> {
+        self.record_heartbeat(&heartbeat.client, heartbeat.pid, &heartbeat.status);
+        Ok(())
+    }
     fn list_processes(
         &self,
         rules: &RuleEngine,

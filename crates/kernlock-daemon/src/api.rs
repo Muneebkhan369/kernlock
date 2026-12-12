@@ -34,6 +34,8 @@ struct StatusResponse {
     state_reason: Option<String>,
     platform_name: String,
     enforcement_mechanism: String,
+    provider_health: kernlock_core::ProviderHealth,
+    version: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +179,9 @@ pub fn build_router(
         .route("/api/definitions/update", post(update_definitions_endpoint))
         .route("/api/report", get(get_report))
         .route("/api/report/markdown", get(get_report_markdown))
+        .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/config/export", get(export_config))
+        .route("/api/config/import", post(import_config))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             security_middleware,
@@ -210,7 +215,9 @@ pub fn build_router(
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "kernlockd" }))
+    Json(
+        serde_json::json!({ "status": "ok", "service": "kernlockd", "version": env!("CARGO_PKG_VERSION") }),
+    )
 }
 
 async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -228,6 +235,8 @@ async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         state_reason: runtime_status.state_reason,
         platform_name: runtime_status.platform_name,
         enforcement_mechanism: runtime_status.enforcement_mechanism,
+        provider_health: runtime_status.provider_health,
+        version: env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -465,6 +474,37 @@ async fn update_definitions_endpoint(
     state
         .engine
         .update_definitions(bundle)
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ImportConfigRequest {
+    envelope: serde_json::Value,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    confirm_downgrade: bool,
+}
+async fn get_diagnostics(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.engine.diagnostics(false))
+}
+async fn export_config(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    state
+        .engine
+        .export_config()
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+async fn import_config(
+    State(state): State<AppState>,
+    Json(req): Json<ImportConfigRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    state
+        .engine
+        .import_config(&req.envelope, req.dry_run, req.confirm_downgrade)
         .map(Json)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))
 }

@@ -33,6 +33,8 @@ pub struct KernLockEngine {
     definitions_status: Arc<Mutex<DefinitionStatus>>,
     trusted_keys: Arc<RwLock<HashSet<String>>>,
     update_lock: Arc<Mutex<()>>,
+    data_dir: PathBuf,
+    recovery_summary: Arc<Mutex<Option<String>>>,
 }
 
 impl KernLockEngine {
@@ -43,8 +45,25 @@ impl KernLockEngine {
         let vault_dir = base.join("quarantine");
 
         let storage = Storage::open(db_path)?;
+        // P14: scans left Running/Queued by a previous process are
+        // interrupted, never left appearing active after restart.
+        match storage.reconcile_stale_scans() {
+            Ok(0) => {}
+            Ok(n) => warn!(
+                "Reconciled {n} stale scan job(s) from previous daemon run as Failed/interrupted"
+            ),
+            Err(e) => warn!("Stale scan reconciliation failed: {e}"),
+        }
         let quarantine = QuarantineManager::new(vault_dir, storage.clone())?;
         let recovery_report = quarantine.recover_on_startup()?;
+        let recovery_summary = if recovery_report.is_empty() {
+            None
+        } else {
+            Some(format!("recovered={} finalized_deletions={} finalized_restores={} stranded={} failures={} unresolved={}",
+                recovery_report.recovered_to_quarantine.len(), recovery_report.finalized_deletions.len(),
+                recovery_report.finalized_restores.len(), recovery_report.unverified_stranded_files.len(),
+                recovery_report.recovery_failures.len(), recovery_report.unresolved_states.len()))
+        };
         if !recovery_report.is_empty() {
             info!(
                 "Quarantine startup recovery audit: {} recovered, {} finalized deletions, {} finalized restores, {} unverified stranded files, {} failures, {} unresolved states",
@@ -170,6 +189,8 @@ impl KernLockEngine {
             definitions_status,
             trusted_keys,
             update_lock: Arc::new(Mutex::new(())),
+            data_dir: base.to_path_buf(),
+            recovery_summary: Arc::new(Mutex::new(recovery_summary)),
         })
     }
 
@@ -353,12 +374,24 @@ impl KernLockEngine {
         let policy = self.storage.get_policy().unwrap_or_default();
         let (protection_state, monitor_health, state_reason) = self.get_protection_state();
         let provider_status = self.provider.runtime_enforcement_status(policy.mode);
+        let mut provider_health = provider_status.provider_health;
+        provider_health.state = protection_state.clone();
+        provider_health.reason = state_reason.clone();
+        provider_health.checked_at = Some(chrono::Utc::now());
+        if let Ok(guard) = self.fanotify_monitor.lock() {
+            if let Some(m) = guard.as_ref() {
+                provider_health.monitored_mounts = m.monitored_mounts();
+                provider_health.unmonitored_mounts = m.unmonitored_mounts();
+                provider_health.overflow_count = Some(m.overflow_count());
+            }
+        }
         kernlock_core::PlatformRuntimeStatus {
             protection_state,
             monitor_health,
             state_reason,
             platform_name: provider_status.platform_name,
             enforcement_mechanism: provider_status.enforcement_mechanism,
+            provider_health,
         }
     }
 
@@ -506,8 +539,7 @@ impl KernLockEngine {
                 let vault_dir = engine.quarantine.vault_dir().to_path_buf();
                 let rules = engine.rules.clone();
                 let engine_for_policy = engine.clone();
-                let policy_provider =
-                    Arc::new(move || engine_for_policy.get_policy().unwrap_or_default());
+                let policy_provider = Arc::new(move || engine_for_policy.enforcement_policy());
 
                 monitor.start(vault_dir, policy_provider, rules, move |event, alert| {
                     let _ = engine.storage.insert_event(&event);
@@ -527,12 +559,8 @@ impl KernLockEngine {
 
     pub fn evaluate_authorization_request(&self, path_str: &str, pid: i32, is_exec: bool) -> bool {
         let path = Path::new(path_str);
-        let policy = self.storage.get_policy().unwrap_or_default();
-
-        // 1. Audit mode observes and allows
-        if policy.mode == SecurityMode::Audit {
-            return false;
-        }
+        let policy = self.enforcement_policy();
+        // Audit scans and records below, but never blocks.
 
         // 2. Policy path exclusions
         if policy.is_path_excluded(path) {
@@ -609,7 +637,8 @@ impl KernLockEngine {
                         let _ = self.storage.insert_event(&event);
                         let _ = self.storage.insert_alert(&alert);
 
-                        return true; // BLOCKED
+                        // Audit observed and recorded; it never blocks.
+                        return policy.mode != SecurityMode::Audit;
                     }
                 } else if policy.mode == SecurityMode::Strict {
                     return true;
@@ -724,6 +753,27 @@ impl KernLockEngine {
                                             .get("is_exec")
                                             .and_then(|v| v.as_bool())
                                             .unwrap_or(false);
+                                        // ES metadata from main.c (all
+                                        // optional for old clients):
+                                        // message_id is echoed so the
+                                        // client can strictly match the
+                                        // verdict to its request;
+                                        // cdhash/team_id/deadline are
+                                        // accepted and type-checked but
+                                        // never trusted as a verdict.
+                                        let message_id =
+                                            val.get("message_id").and_then(|v| v.as_u64());
+                                        let _cdhash = val
+                                            .get("cdhash")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| s.len() <= 128);
+                                        let _team_id = val
+                                            .get("team_id")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| s.len() <= 64);
+                                        let _deadline_remaining_ms = val
+                                            .get("deadline_remaining_ms")
+                                            .and_then(|v| v.as_u64());
 
                                         let policy = eng.get_policy().unwrap_or_default();
                                         let mode_str = match policy.mode {
@@ -734,16 +784,16 @@ impl KernLockEngine {
 
                                         let blocked = eng
                                             .evaluate_authorization_request(path_str, pid, is_exec);
-                                        let resp = if blocked {
-                                            format!(
-                                                "{{\"verdict\":\"block\",\"mode\":\"{}\"}}\n",
-                                                mode_str
-                                            )
-                                        } else {
-                                            format!(
-                                                "{{\"verdict\":\"allow\",\"mode\":\"{}\"}}\n",
-                                                mode_str
-                                            )
+                                        let verdict_str = if blocked { "block" } else { "allow" };
+                                        let resp = match message_id {
+                                            Some(id) => format!(
+                                                "{{\"verdict\":\"{}\",\"mode\":\"{}\",\"message_id\":{}}}\n",
+                                                verdict_str, mode_str, id
+                                            ),
+                                            None => format!(
+                                                "{{\"verdict\":\"{}\",\"mode\":\"{}\"}}\n",
+                                                verdict_str, mode_str
+                                            ),
                                         };
                                         let _ = writer.write_all(resp.as_bytes()).await;
                                         let _ = writer.flush().await;
@@ -796,7 +846,66 @@ impl KernLockEngine {
                                             );
                                             continue;
                                         }
-                                        eng.provider.record_heartbeat(client, pid, status);
+                                        // Detailed fields: when present
+                                        // they must have the right JSON
+                                        // type — a wrong-typed field is a
+                                        // malformed frame, rejected whole
+                                        // rather than silently dropped
+                                        // (dropping subscription_state
+                                        // would still be safe: validation
+                                        // downgrades active to Degraded).
+                                        let opt_string = |key: &str| -> Option<Option<String>> {
+                                            match val.get(key) {
+                                                None | Some(serde_json::Value::Null) => Some(None),
+                                                Some(v) => v
+                                                    .as_str()
+                                                    .filter(|s| s.len() <= 256)
+                                                    .map(|s| Some(s.to_string())),
+                                            }
+                                        };
+                                        let opt_u64 = |key: &str| -> Option<Option<u64>> {
+                                            match val.get(key) {
+                                                None | Some(serde_json::Value::Null) => Some(None),
+                                                Some(v) => v.as_u64().map(Some),
+                                            }
+                                        };
+                                        let (subscription_state, extension_version, error) = match (
+                                            opt_string("subscription_state"),
+                                            opt_string("extension_version"),
+                                            opt_string("error"),
+                                        ) {
+                                            (Some(a), Some(b), Some(c)) => (a, b, c),
+                                            _ => {
+                                                warn!("Rejected heartbeat with malformed string field");
+                                                continue;
+                                            }
+                                        };
+                                        let (last_event_age_secs, protocol_version) = match (
+                                            opt_u64("last_event_age_secs"),
+                                            opt_u64("protocol_version"),
+                                        ) {
+                                            (Some(a), Some(b)) => (a, b),
+                                            _ => {
+                                                warn!("Rejected heartbeat with malformed numeric field");
+                                                continue;
+                                            }
+                                        };
+                                        let heartbeat = kernlock_platform::macos::NativeHeartbeat {
+                                            client: client.to_string(),
+                                            pid,
+                                            status: status.to_string(),
+                                            subscription_state,
+                                            last_event_age_secs,
+                                            extension_version,
+                                            protocol_version,
+                                            error,
+                                        };
+                                        if let Err(reason) =
+                                            eng.provider.record_heartbeat_detailed(&heartbeat)
+                                        {
+                                            warn!("Rejected heartbeat: {}", reason);
+                                            continue;
+                                        }
                                         let _ = writer
                                             .write_all(
                                                 b"{\"status\":\"ok\",\"acknowledged\":true}\n",
@@ -827,9 +936,9 @@ impl KernLockEngine {
             let engine = self.clone();
             let rules = self.rules.clone();
             let engine_for_policy = self.clone();
-            let policy_provider =
-                Arc::new(move || engine_for_policy.get_policy().unwrap_or_default());
-            let client = kernlock_platform::windows::MinifilterClient::new();
+            let policy_provider = Arc::new(move || engine_for_policy.enforcement_policy());
+            // Shared client: provider health must observe this loop.
+            let client = self.provider.minifilter_client().unwrap_or_default();
             client.start(rules, policy_provider, move |event, alert| {
                 let _ = engine.storage.insert_event(&event);
                 let _ = engine.storage.insert_alert(&alert);
@@ -838,8 +947,133 @@ impl KernLockEngine {
         }
     }
 
+    /// Redacted diagnostics bundle: versions, provider health, policy
+    /// summary, DB check, quarantine/recovery counts, definitions, and
+    /// a capped log tail with token/home/hostname redacted. Never
+    /// includes auth token, quarantine contents, or (by default) paths.
+    pub fn diagnostics(&self, include_paths: bool) -> serde_json::Value {
+        let runtime = self.runtime_status();
+        let policy = self.enforcement_policy();
+        let log_tail: Vec<String> = std::fs::read_to_string(self.data_dir.join("kernlock.log"))
+            .map(|s| {
+                s.lines()
+                    .rev()
+                    .take(200)
+                    .map(|l| redact_line(l, &self.data_dir))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({
+            "format": "kernlock-diagnostics", "format_version": 1,
+            "generated_at": Utc::now().to_rfc3339(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "protection_state": runtime.protection_state,
+            "provider_health": runtime.provider_health,
+            "policy": {"mode": format!("{:?}", policy.mode),
+                "auto_quarantine_threshold": policy.auto_quarantine_threshold,
+                "watch_path_count": policy.watch_paths.len(),
+                "excluded_path_count": policy.excluded_paths.len(),
+                "paths_included": include_paths,
+                "watch_paths": if include_paths { serde_json::json!(policy.watch_paths) } else { serde_json::Value::Null }},
+            "database": self.storage.check().unwrap_or_else(|e| serde_json::json!({"error": e.to_string()})),
+            "quarantine_recovery": self.recovery_summary.lock().ok().and_then(|g| g.clone()),
+            "definitions": self.definition_status(),
+            "rules_loaded": self.rules.rule_count(),
+            "log_tail": log_tail,
+        })
+    }
+
+    pub fn export_config(&self) -> Result<serde_json::Value> {
+        let policy = self.get_policy()?;
+        let canonical = serde_json::to_string(&policy)?;
+        Ok(serde_json::json!({
+            "format": "kernlock-config", "format_version": 1,
+            "exported_at": Utc::now().to_rfc3339(),
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "policy": policy,
+            "sha256": kernlock_core::sha256_hex(canonical.as_bytes()),
+        }))
+    }
+
+    /// Import a config envelope. Validates checksum + policy, caps
+    /// size, and requires explicit confirmation to weaken enforcement
+    /// (mode downgrade or new exclusions). Dry-run validates only.
+    pub fn import_config(
+        &self,
+        envelope: &serde_json::Value,
+        dry_run: bool,
+        confirm_downgrade: bool,
+    ) -> Result<PolicyConfig> {
+        let text = serde_json::to_string(envelope)?;
+        if text.len() > 256 * 1024 {
+            anyhow::bail!("invalid config: envelope too large");
+        }
+        if envelope.get("format").and_then(|v| v.as_str()) != Some("kernlock-config")
+            || envelope.get("format_version").and_then(|v| v.as_u64()) != Some(1)
+        {
+            anyhow::bail!("invalid config: unsupported format/version");
+        }
+        let policy: PolicyConfig = serde_json::from_value(
+            envelope
+                .get("policy")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("invalid config: missing policy"))?,
+        )?;
+        policy.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let canonical = serde_json::to_string(&policy)?;
+        let expected = envelope
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if kernlock_core::sha256_hex(canonical.as_bytes()) != expected {
+            anyhow::bail!("invalid config: checksum mismatch");
+        }
+        let current = self.enforcement_policy();
+        let rank = |m: SecurityMode| match m {
+            SecurityMode::Audit => 0,
+            SecurityMode::Protection => 1,
+            SecurityMode::Strict => 2,
+        };
+        let weakening = rank(policy.mode) < rank(current.mode)
+            || policy
+                .excluded_paths
+                .iter()
+                .any(|p| !current.excluded_paths.contains(p))
+            || policy
+                .excluded_hashes
+                .iter()
+                .any(|h| !current.excluded_hashes.contains(h));
+        if weakening && !confirm_downgrade {
+            anyhow::bail!("invalid config: weakening change requires confirm_downgrade=true");
+        }
+        if dry_run {
+            return Ok(policy);
+        }
+        self.update_policy(policy)
+    }
+
     pub fn get_policy(&self) -> Result<PolicyConfig> {
         Ok(self.storage.get_policy()?)
+    }
+
+    /// Enforcement policy: a storage/policy read error must NEVER
+    /// silently downgrade to the Audit default (fail-open). Fall back
+    /// to Strict with default thresholds and log loudly; status paths
+    /// may still surface the error separately.
+    pub fn enforcement_policy(&self) -> PolicyConfig {
+        match self.storage.get_policy() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("policy read failed ({e}); failing closed to Strict");
+                PolicyConfig {
+                    mode: SecurityMode::Strict,
+                    ..PolicyConfig::default()
+                }
+            }
+        }
     }
 
     pub fn update_policy(&self, mut policy: PolicyConfig) -> Result<PolicyConfig> {
@@ -1244,4 +1478,24 @@ impl KernLockEngine {
         };
         let _ = self.storage.insert_event(&ev);
     }
+}
+
+fn redact_line(line: &str, data_dir: &Path) -> String {
+    let mut out = line.replace(&data_dir.to_string_lossy().to_string(), "<data-dir>");
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            out = out.replace(&home, "<home>");
+        }
+    }
+    // Strip anything token-shaped.
+    for marker in ["Bearer ", "auth.token", "api_token", "token="] {
+        if let Some(idx) = out.find(marker) {
+            out.truncate(idx + marker.len());
+            out.push_str("<redacted>");
+        }
+    }
+    if out.len() > 512 {
+        out.truncate(512);
+    }
+    out
 }

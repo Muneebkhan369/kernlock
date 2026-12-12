@@ -1033,8 +1033,8 @@ export default function App() {
                         </span>
                       </td>
                       <td>
-                        <span className={`badge ${c.enforcement_available ? "sev-low" : "sev-info"}`}>
-                          {c.enforcement_available ? "Active" : "Audit Only"}
+                        <span className={`badge ${c.enforcement_available && isKernelEnforcing ? "sev-low" : "sev-info"}`}>
+                          {c.enforcement_available ? (isKernelEnforcing ? "Enforcing" : "Available, not enforcing") : "Unavailable"}
                         </span>
                       </td>
                       <td>{c.active_mode}</td>
@@ -1601,11 +1601,11 @@ export default function App() {
                 Detect. Block. Explain.
               </div>
               <p style={{ maxWidth: 540, margin: "14px auto", color: "var(--muted)", fontSize: "0.9rem" }}>
-                Production-grade endpoint antivirus and pre-execution threat defense system designed for Linux, Windows, and macOS.
+                Early-stage, Linux-first endpoint security. Linux execution blocking is CI-runtime-verified for tested scenarios; Windows and macOS native enforcement are build-verified only, pending Microsoft/Apple signing and entitlement. Not production-ready; YARA is not implemented.
               </p>
               <div className="row" style={{ justifyContent: "center", gap: 24, margin: "20px 0" }}>
                 <div>Version: <strong>0.1.0</strong></div>
-                <div>Status: <strong style={{ color: "#22c55e" }}>Operational</strong></div>
+                <div>Status: <strong>Early-stage — see capability status</strong></div>
                 <div>API Endpoint: <span className="mono">http://127.0.0.1:17420</span></div>
               </div>
               <div style={{ fontSize: "0.8rem", color: "var(--muted)" }}>

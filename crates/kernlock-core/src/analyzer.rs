@@ -219,6 +219,23 @@ pub fn scan_stream_reader<R: Read>(
     rules: &RuleEngine,
     policy: &PolicyConfig,
 ) -> io::Result<FileScanResult> {
+    scan_stream_reader_deadline(reader, path_hint, rules, policy, None)
+}
+
+/// Bounded scan: enforces `policy.max_scan_file_size_mb` and an optional
+/// wall-clock deadline inside the read loop. Previously the size cap was
+/// validated but never enforced and a huge/growing/slow file could pin a
+/// fanotify worker indefinitely (host DoS: pool saturation denies all exec
+/// in Protection). Exceeding either bound is a scan *error*, so callers'
+/// failure policy applies (deny in Protection/Strict, allow+degrade Audit).
+pub fn scan_stream_reader_deadline<R: Read>(
+    reader: &mut R,
+    path_hint: &str,
+    rules: &RuleEngine,
+    policy: &PolicyConfig,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<FileScanResult> {
+    let max_bytes = policy.max_scan_file_size_mb.saturating_mul(1024 * 1024);
     let mut hasher = Sha256::new();
     let mut inspect_buf = Vec::with_capacity(DEFAULT_MAX_INSPECT_BYTES);
     let mut read_buf = [0u8; 64 * 1024];
@@ -231,11 +248,28 @@ pub fn scan_stream_reader<R: Read>(
     let mut seen_rule_ids = std::collections::HashSet::new();
 
     loop {
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "scan deadline exceeded",
+                ));
+            }
+        }
         let n = reader.read(&mut read_buf)?;
         if n == 0 {
             break;
         }
         total_bytes += n as u64;
+        if total_bytes > max_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "file exceeds max_scan_file_size_mb ({} MiB); refusing unbounded scan",
+                    policy.max_scan_file_size_mb
+                ),
+            ));
+        }
         let chunk = &read_buf[..n];
         hasher.update(chunk);
 
@@ -326,6 +360,29 @@ pub fn scan_file_from_fd(
 
     let mut file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
     scan_stream_reader(&mut file, path_hint, rules, policy)
+}
+
+#[cfg(unix)]
+pub fn scan_file_from_fd_deadline(
+    raw_fd: std::os::fd::RawFd,
+    path_hint: &str,
+    rules: &RuleEngine,
+    policy: &PolicyConfig,
+    deadline: std::time::Instant,
+) -> io::Result<FileScanResult> {
+    use std::os::fd::FromRawFd;
+    let dup_fd = unsafe { libc::dup(raw_fd) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seek_res = unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
+    if seek_res < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+    scan_stream_reader_deadline(&mut file, path_hint, rules, policy, Some(deadline))
 }
 
 #[cfg(not(unix))]

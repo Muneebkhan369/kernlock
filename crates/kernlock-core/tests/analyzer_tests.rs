@@ -268,3 +268,28 @@ fn policy_validate_rejects_neutering_values() {
     policy.excluded_hashes = vec!["not-a-sha256".to_string()];
     assert!(policy.validate().is_err());
 }
+
+#[test]
+fn scan_enforces_max_file_size_and_deadline() {
+    let rules = RuleEngine::builtin();
+    let policy = PolicyConfig {
+        max_scan_file_size_mb: 1,
+        ..Default::default()
+    };
+    let data = vec![0x90u8; 2 * 1024 * 1024];
+    let mut cursor = std::io::Cursor::new(data);
+    let err = kernlock_core::scan_stream_reader(&mut cursor, "big.bin", &rules, &policy)
+        .expect_err("oversize scan must error, not pin a worker");
+    assert!(err.to_string().contains("max_scan_file_size_mb"), "{err}");
+    // Past deadline errors immediately.
+    let mut cursor = std::io::Cursor::new(vec![1u8; 1024]);
+    let err = kernlock_core::analyzer::scan_stream_reader_deadline(
+        &mut cursor,
+        "x.bin",
+        &rules,
+        &PolicyConfig::default(),
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+    )
+    .expect_err("expired deadline must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}

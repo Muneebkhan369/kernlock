@@ -52,7 +52,7 @@ kernlock generate-signing-key \
 
 3. Deploy `signed_bundle_v2026.11.2.json` to the update distribution server or ingest it into running daemons via the API:
    ```bash
-   curl -X POST http://127.0.0.1:17420/api/v1/definitions/update \
+   curl -X POST http://127.0.0.1:17420/api/definitions/update \
        -H "Authorization: Bearer <AUTH_TOKEN>" \
        -H "Content-Type: application/json" \
        -d @signed_bundle_v2026.11.2.json

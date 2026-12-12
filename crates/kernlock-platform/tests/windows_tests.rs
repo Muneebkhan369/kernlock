@@ -156,11 +156,19 @@ fn test_raw_c_matching_minifilter_request_verdict_evaluation() {
             process_id: 1234,
             thread_id: 5678,
             timestamp: 999999,
+            version: kernlock_platform::windows::KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: kernlock_platform::windows::KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: 5555,
+            nonce: 0x5eed_5555,
         },
         desired_access: 0x0000_0020, // FILE_EXECUTE
         parent_process_id: 4,
         file_id: 0,
         volume_serial_number: 0,
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
         file_path: file_path_utf16,
     };
 
@@ -197,11 +205,19 @@ fn test_raw_c_matching_minifilter_request_verdict_evaluation() {
             process_id: 1234,
             thread_id: 5678,
             timestamp: 999999,
+            version: kernlock_platform::windows::KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: kernlock_platform::windows::KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: 6666,
+            nonce: 0x5eed_6666,
         },
         desired_access: 0x0000_0020,
         parent_process_id: 4,
         file_id: 0,
         volume_serial_number: 0,
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
         file_path: missing_path_utf16,
     };
 
@@ -268,11 +284,19 @@ fn test_windows_file_identity_safety_and_toctou_prevention() {
             process_id: 1234,
             thread_id: 5678,
             timestamp: 999999,
+            version: kernlock_platform::windows::KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: kernlock_platform::windows::KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: 7001,
+            nonce: 0x5eed_7001,
         },
         desired_access: 0x0000_0020,
         parent_process_id: 4,
         file_id: 0,
         volume_serial_number: 0,
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
         file_path: file_path_utf16,
     };
     let strict_policy = PolicyConfig {
@@ -313,11 +337,19 @@ fn test_windows_file_identity_safety_and_toctou_prevention() {
             process_id: 1234,
             thread_id: 5678,
             timestamp: 999999,
+            version: kernlock_platform::windows::KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: kernlock_platform::windows::KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: 7002,
+            nonce: 0x5eed_7002,
         },
         desired_access: 0x0000_0020,
         parent_process_id: 4,
         file_id: 0xDEAD_BEEF_CAFE_BABE, // definitely does not match actual file index/inode
         volume_serial_number: 0,
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
         file_path: file_path_utf16,
     };
     let toctou_prot_resp =
@@ -349,11 +381,19 @@ fn test_windows_file_identity_safety_and_toctou_prevention() {
             process_id: 1234,
             thread_id: 5678,
             timestamp: 999999,
+            version: kernlock_platform::windows::KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: kernlock_platform::windows::KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: 7003,
+            nonce: 0x5eed_7003,
         },
         desired_access: 0x0000_0020,
         parent_process_id: 4,
         file_id: 0,
         volume_serial_number: 0x1234_5678, // non-zero expected volume serial that won't match opened file
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
         file_path: file_path_utf16,
     };
     let vol_resp =
@@ -366,4 +406,298 @@ fn test_windows_file_identity_safety_and_toctou_prevention() {
         "Mismatched Volume Serial (TOCTOU) must fail closed in Protection mode"
     );
     assert_eq!(vol_ntstatus, STATUS_ACCESS_DENIED);
+}
+
+fn make_raw_request(
+    message_id: u64,
+    path: &str,
+) -> kernlock_platform::windows::RawExecutionRequestMsg {
+    use kernlock_platform::windows::{
+        RawExecutionRequestMsg, RawMinifilterMsgHeader, KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+        KERNLOCK_MSG_EXECUTION_REQUEST,
+    };
+    let mut file_path = [0u16; 1024];
+    for (i, c) in path.encode_utf16().enumerate() {
+        if i < 1023 {
+            file_path[i] = c;
+        }
+    }
+    RawExecutionRequestMsg {
+        header: RawMinifilterMsgHeader {
+            message_id,
+            process_id: 1234,
+            thread_id: 5678,
+            timestamp: 999999,
+            version: KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+            message_type: KERNLOCK_MSG_EXECUTION_REQUEST,
+            sequence: message_id,
+            nonce: 0xabcd_0000 + message_id,
+        },
+        desired_access: 0x0000_0020,
+        parent_process_id: 4,
+        file_id: 0,
+        volume_serial_number: 0,
+        file_attributes: 0,
+        reparse_tag: 0,
+        file_size: 0,
+        last_write_time: 0,
+        file_path,
+    }
+}
+
+#[test]
+fn test_protocol_v3_layouts_match_c_header() {
+    use kernlock_platform::windows::{
+        KernlockPolicyUpdateMsg, RawExecutionRequestMsg, RawExecutionResponseMsg,
+        RawMinifilterMsgHeader,
+    };
+    // Packed sizes from kernlock_filter.h (#pragma pack(1)).
+    assert_eq!(std::mem::size_of::<RawMinifilterMsgHeader>(), 48);
+    assert_eq!(std::mem::size_of::<RawExecutionRequestMsg>(), 2140);
+    assert_eq!(std::mem::size_of::<RawExecutionResponseMsg>(), 296);
+    assert_eq!(std::mem::size_of::<KernlockPolicyUpdateMsg>(), 24);
+}
+
+#[test]
+fn test_port_context_and_policy_update_validation() {
+    use kernlock_platform::windows::{
+        validate_policy_update, validate_port_context, KernlockPolicyUpdateMsg,
+        KERNLOCK_MESSAGE_PROTOCOL_VERSION, KERNLOCK_MSG_POLICY_UPDATE,
+    };
+    let production = KernlockPortContext {
+        version: KERNLOCK_PORT_CONTEXT_VERSION,
+        strict_mode: 1,
+        connection_kind: KERNLOCK_CONNECTION_PRODUCTION,
+        reserved: 0,
+    };
+    assert_eq!(
+        validate_port_context(&production, 16).unwrap(),
+        KERNLOCK_CONNECTION_PRODUCTION
+    );
+    // Legacy v1, bad kind, bad StrictMode, nonzero Reserved, wrong size.
+    for bad in [
+        KernlockPortContext {
+            version: 1,
+            ..production
+        },
+        KernlockPortContext {
+            connection_kind: 7,
+            ..production
+        },
+        KernlockPortContext {
+            strict_mode: 2,
+            ..production
+        },
+        KernlockPortContext {
+            reserved: 1,
+            ..production
+        },
+    ] {
+        assert!(validate_port_context(&bad, 16).is_err());
+    }
+    assert!(validate_port_context(&production, 8).is_err());
+    assert!(validate_port_context(&production, 20).is_err());
+
+    let clear_strict = KernlockPolicyUpdateMsg {
+        version: KERNLOCK_MESSAGE_PROTOCOL_VERSION,
+        message_type: KERNLOCK_MSG_POLICY_UPDATE,
+        strict_mode: 0,
+        reserved: 0,
+        sequence: 5,
+    };
+    // Authenticated production, fresh sequence: accepted.
+    assert!(!validate_policy_update(&clear_strict, 24, true, 4).unwrap());
+    // Probe / unauthenticated connection: rejected even if well formed.
+    assert!(validate_policy_update(&clear_strict, 24, false, 4).is_err());
+    // Replay of the same (or an older) sequence: rejected.
+    assert!(validate_policy_update(&clear_strict, 24, true, 5).is_err());
+    assert!(validate_policy_update(&clear_strict, 24, true, 9).is_err());
+    // Wrong version/type/size/StrictMode.
+    assert!(validate_policy_update(
+        &KernlockPolicyUpdateMsg {
+            version: 2,
+            ..clear_strict
+        },
+        24,
+        true,
+        4
+    )
+    .is_err());
+    assert!(validate_policy_update(
+        &KernlockPolicyUpdateMsg {
+            message_type: 99,
+            ..clear_strict
+        },
+        24,
+        true,
+        4
+    )
+    .is_err());
+    assert!(validate_policy_update(&clear_strict, 8, true, 4).is_err());
+    assert!(validate_policy_update(
+        &KernlockPolicyUpdateMsg {
+            strict_mode: 3,
+            ..clear_strict
+        },
+        24,
+        true,
+        4
+    )
+    .is_err());
+}
+
+#[test]
+fn test_execution_request_and_response_validation() {
+    use kernlock_platform::windows::{
+        validate_execution_request, validate_execution_response, RawExecutionResponseMsg,
+    };
+    let req = make_raw_request(42, "C:\\Windows\\Temp\\app.exe");
+    assert!(validate_execution_request(&req).is_ok());
+
+    let mut bad_version = req;
+    bad_version.header.version = 2;
+    assert!(validate_execution_request(&bad_version).is_err());
+    let mut bad_seq = req;
+    bad_seq.header.sequence = 41;
+    assert!(validate_execution_request(&bad_seq).is_err());
+    let mut zero_nonce = req;
+    zero_nonce.header.nonce = 0;
+    assert!(validate_execution_request(&zero_nonce).is_err());
+    let mut bad_type = req;
+    bad_type.header.message_type = 1;
+    assert!(validate_execution_request(&bad_type).is_err());
+
+    let nonce = req.header.nonce;
+    let ok =
+        RawExecutionResponseMsg::for_request(&req, ExecutionVerdict::Allow, STATUS_SUCCESS, "ok");
+    assert_eq!(
+        validate_execution_response(&ok, 296, 42, 42, nonce).unwrap(),
+        ExecutionVerdict::Allow
+    );
+    // Stale/replayed reply: wrong nonce or sequence.
+    assert!(validate_execution_response(&ok, 296, 42, 42, nonce + 1).is_err());
+    assert!(validate_execution_response(&ok, 296, 42, 41, nonce).is_err());
+    assert!(validate_execution_response(&ok, 296, 43, 42, nonce).is_err());
+    // Short reply, unknown verdict, inconsistent NtStatus.
+    assert!(validate_execution_response(&ok, 100, 42, 42, nonce).is_err());
+    let mut unknown = ok;
+    unknown.verdict = 99;
+    assert!(validate_execution_response(&unknown, 296, 42, 42, nonce).is_err());
+    let mut inconsistent = ok;
+    inconsistent.ntstatus = STATUS_ACCESS_DENIED;
+    assert!(validate_execution_response(&inconsistent, 296, 42, 42, nonce).is_err());
+}
+
+#[test]
+fn test_identity_comparison_simulation() {
+    // Simulation of the pre/post-scan comparison logic with synthetic
+    // identity records; this is not Windows runtime evidence.
+    use kernlock_platform::windows::{compare_file_identity, FileIdentityRecord};
+    let before = FileIdentityRecord {
+        file_id: 100,
+        volume_serial_number: 0x1234,
+        size: 4096,
+        mtime_ticks: 555,
+        sha256_hex: Some("aa".repeat(32)),
+        is_reparse_point: false,
+        reparse_tag: 0,
+    };
+    assert!(compare_file_identity(&before, &before.clone(), SecurityMode::Strict).is_ok());
+
+    // Same-size swap: only the hash changes. Size-only checking (the
+    // old behaviour) would have allowed this.
+    let mut swapped = before.clone();
+    swapped.sha256_hex = Some("bb".repeat(32));
+    for mode in [SecurityMode::Strict, SecurityMode::Protection] {
+        let err = compare_file_identity(&before, &swapped, mode).unwrap_err();
+        assert!(err.contains("TOCTOU"), "{}", err);
+    }
+    // Each identity field changing is a TOCTOU denial.
+    for mutate in [
+        |r: &mut FileIdentityRecord| r.file_id = 101,
+        |r: &mut FileIdentityRecord| r.volume_serial_number = 0x9999,
+        |r: &mut FileIdentityRecord| r.size = 4097,
+        |r: &mut FileIdentityRecord| r.mtime_ticks = 556,
+        |r: &mut FileIdentityRecord| r.is_reparse_point = true,
+    ] {
+        let mut after = before.clone();
+        mutate(&mut after);
+        assert!(compare_file_identity(&before, &after, SecurityMode::Protection).is_err());
+    }
+    // Missing hash: Strict denies, Protection tolerates the missing
+    // value only (never a mismatch).
+    let mut no_hash = before.clone();
+    no_hash.sha256_hex = None;
+    assert!(compare_file_identity(&no_hash, &no_hash.clone(), SecurityMode::Strict).is_err());
+    assert!(compare_file_identity(&no_hash, &no_hash.clone(), SecurityMode::Protection).is_ok());
+}
+
+#[test]
+fn test_reparse_point_and_nt_path_handling() {
+    use kernlock_core::rules::RuleEngine;
+    use kernlock_core::PolicyConfig;
+    use kernlock_platform::windows::{
+        nt_path_to_win32, reparse_point_verdict, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    assert_eq!(
+        reparse_point_verdict(true, SecurityMode::Strict),
+        Some(ExecutionVerdict::Block)
+    );
+    assert_eq!(
+        reparse_point_verdict(true, SecurityMode::Protection),
+        Some(ExecutionVerdict::Block)
+    );
+    assert_eq!(reparse_point_verdict(true, SecurityMode::Audit), None);
+    assert_eq!(reparse_point_verdict(false, SecurityMode::Strict), None);
+
+    assert_eq!(
+        nt_path_to_win32("\\Device\\HarddiskVolume2\\Windows\\app.exe"),
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume2\\Windows\\app.exe"
+    );
+    assert_eq!(nt_path_to_win32("\\??\\C:\\app.exe"), "C:\\app.exe");
+    assert_eq!(nt_path_to_win32("C:\\app.exe"), "C:\\app.exe");
+
+    // A driver-flagged reparse point is blocked without scanning,
+    // even in Protection mode and even if the target does not exist.
+    let client = MinifilterClient::new();
+    let rules = RuleEngine::builtin();
+    let policy = PolicyConfig {
+        mode: SecurityMode::Protection,
+        ..Default::default()
+    };
+    let mut req = make_raw_request(8001, "C:\\Windows\\Temp\\link.exe");
+    req.file_attributes = FILE_ATTRIBUTE_REPARSE_POINT;
+    req.reparse_tag = 0xa000_000c; // IO_REPARSE_TAG_SYMLINK
+    let resp = client.evaluate_request(&req, &rules, &policy, &|_, _| {});
+    assert_eq!({ resp.verdict }, ExecutionVerdict::Block as u32);
+    assert_eq!({ resp.nonce }, { req.header.nonce });
+    assert_eq!({ resp.sequence }, 8001);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_scan_path_refused_simulation() {
+    // Unix simulation of the reparse refusal: scanning through a
+    // symlink must block in Protection mode, not follow the link.
+    use kernlock_core::rules::RuleEngine;
+    use kernlock_core::PolicyConfig;
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("real_app.exe");
+    std::fs::File::create(&target)
+        .unwrap()
+        .write_all(b"#!/bin/sh\necho hello\n")
+        .unwrap();
+    let link = tmp.path().join("link_app.exe");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let client = MinifilterClient::new();
+    let rules = RuleEngine::builtin();
+    let policy = PolicyConfig {
+        mode: SecurityMode::Protection,
+        ..Default::default()
+    };
+    let req = make_raw_request(8002, &link.to_string_lossy());
+    let resp = client.evaluate_request(&req, &rules, &policy, &|_, _| {});
+    assert_eq!({ resp.verdict }, ExecutionVerdict::Block as u32);
 }

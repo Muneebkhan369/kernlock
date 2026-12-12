@@ -7,7 +7,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-VERSION="0.1.0"
+VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+[ -n "$VERSION" ] || { echo "version not found in Cargo.toml" >&2; exit 1; }
 ARCH="$(uname -m)"
 
 case "${ARCH}" in
@@ -60,12 +61,15 @@ Version: ${VERSION}
 Section: admin
 Priority: optional
 Architecture: ${DEB_ARCH}
+Depends: libc6 (>= 2.31)
+Recommends: systemd
 Maintainer: KernLock Security Team <support@kernlock.security>
-Description: KernLock Endpoint Security Daemon
+Description: KernLock Endpoint Security Daemon (early-stage)
  Detect. Block. Explain.
- Next-generation cross-platform endpoint security and antivirus application
- with real-time kernel execution blocking, atomic quarantine recovery,
- and signed threat intelligence.
+ Early-stage Linux-first endpoint security daemon: fanotify execution
+ blocking, static scanning and reversible quarantine. Not a complete
+ antivirus and not production-ready; Windows/macOS native enforcement
+ is build-verified only. YARA is not implemented.
 EOF
 
 # Generate postinst script
@@ -78,9 +82,17 @@ mkdir -p /var/lib/kernlock/quarantine
 chmod 0700 /var/lib/kernlock
 chmod 0700 /var/lib/kernlock/quarantine
 
-# Reload systemd and enable/start service if systemd is active
+if [ "$1" != "configure" ]; then exit 0; fi
+# Reload systemd and enable/start service if systemd is active.
+# Respect an admin-masked unit: never force-enable it on upgrade.
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
+    if [ "$(systemctl is-enabled kernlock.service 2>/dev/null || true)" = "masked" ]; then
+        # Admin-masked unit: respect it. Do not enable, start, or fail
+        # the install; protection stays off until the admin unmasks.
+        echo "WARNING: kernlock.service is masked; not enabling or starting it" >&2
+        exit 0
+    fi
     systemctl enable kernlock.service
     systemctl restart kernlock.service
     if ! systemctl is-active --quiet kernlock.service; then
@@ -99,11 +111,26 @@ cat <<'EOF' > "${PKG_DIR}/DEBIAN/prerm"
 #!/bin/sh
 set -e
 
-# Stop service before removal
-if [ -d /run/systemd/system ]; then
-    systemctl stop kernlock.service || true
-    systemctl disable kernlock.service || true
-fi
+# On upgrade, stop (but do not disable) the daemon before unpack:
+# a Protection-mode daemon fanotify-blocks dpkg writing its own new
+# binary (kernlock.dpkg-new matches signatures in the binary), which
+# made every upgrade fail. Policy mode persists in the state DB and
+# postinst restarts the service, restoring enforcement. The tradeoff
+# is a protection gap during the upgrade window itself.
+# On remove/deconfigure, stop and disable.
+case "$1" in
+    upgrade)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop kernlock.service || true
+        fi
+        ;;
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop kernlock.service || true
+            systemctl disable kernlock.service || true
+        fi
+        ;;
+esac
 
 exit 0
 EOF
@@ -121,16 +148,21 @@ fi
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/kernlock
     rm -rf /etc/kernlock
+    rm -rf /run/kernlock
 fi
 
 exit 0
 EOF
 chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
 
+printf '/etc/kernlock/builtin_rules.yaml\n' > "${PKG_DIR}/DEBIAN/conffiles"
+(cd "${PKG_DIR}" && find usr lib etc -type f -exec md5sum {} + > DEBIAN/md5sums)
 echo "==> Building Debian package..."
+chmod 0755 "${PKG_DIR}/DEBIAN"
 dpkg-deb --build --root-owner-group "${PKG_DIR}"
 
 DEB_FILE="${REPO_ROOT}/target/debian/${PACKAGE_NAME}_${VERSION}_${DEB_ARCH}.deb"
 echo "==> Package successfully created at: ${DEB_FILE}"
+(cd "$(dirname "${DEB_FILE}")" && sha256sum "$(basename "${DEB_FILE}")" > "$(basename "${DEB_FILE}").sha256")
 ls -lh "${DEB_FILE}"
 dpkg -c "${DEB_FILE}"

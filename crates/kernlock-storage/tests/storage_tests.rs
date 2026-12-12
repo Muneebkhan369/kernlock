@@ -249,3 +249,85 @@ fn test_threat_definitions_storage() {
     assert_eq!(loaded.manifest.byte_signatures.len(), 1);
     assert_eq!(loaded.signature_hex, bundle.signature_hex);
 }
+
+#[test]
+fn p14_schema_version_migration_and_stale_scan_reconciliation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("kernlock.db");
+    // Legacy v0 database: one table, no user_version.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("legacy db");
+        conn.execute_batch(
+            "CREATE TABLE scan_jobs (id TEXT PRIMARY KEY, mode TEXT NOT NULL, status TEXT NOT NULL,
+             started_at TEXT NOT NULL, completed_at TEXT, files_scanned INTEGER NOT NULL,
+             files_skipped INTEGER NOT NULL, threats_found INTEGER NOT NULL,
+             errors_count INTEGER NOT NULL, target_paths TEXT NOT NULL, threats_json TEXT NOT NULL);",
+        )
+        .expect("legacy schema");
+    }
+    let storage = Storage::open(&db).expect("open migrated db");
+    assert_eq!(
+        storage.schema_version().expect("version"),
+        kernlock_storage::SCHEMA_VERSION
+    );
+    let job = ScanJobSummary {
+        id: Uuid::new_v4(),
+        mode: ScanMode::Quick,
+        status: ScanStatus::Running,
+        started_at: Utc::now(),
+        completed_at: None,
+        files_scanned: 0,
+        files_skipped: 0,
+        threats_found: 0,
+        errors_count: 0,
+        target_paths: vec!["/tmp".into()],
+        threats: vec![],
+    };
+    storage.insert_scan_job(&job).expect("insert running scan");
+    assert_eq!(storage.reconcile_stale_scans().expect("reconcile"), 1);
+    let loaded = storage.get_scan_job(job.id).expect("load scan");
+    assert_eq!(loaded.status, ScanStatus::Failed);
+    assert!(loaded.completed_at.is_some());
+    // Idempotent: second reconcile changes nothing; reopening keeps version.
+    assert_eq!(storage.reconcile_stale_scans().expect("reconcile again"), 0);
+    drop(storage);
+    let reopened = Storage::open(&db).expect("reopen");
+    assert_eq!(
+        reopened.schema_version().expect("version"),
+        kernlock_storage::SCHEMA_VERSION
+    );
+}
+
+#[test]
+fn p14_corrupt_rows_are_errors_not_substituted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("kernlock.db");
+    let storage = Storage::open(&db).expect("open db");
+    let event = SecurityEvent {
+        id: Uuid::new_v4(),
+        timestamp: Utc::now(),
+        category: EventCategory::Process,
+        severity: Severity::High,
+        title: "t".into(),
+        description: "d".into(),
+        target: "/tmp/x".into(),
+        risk_score: 1,
+        action_taken: "Blocked".into(),
+        rule_ids: vec![],
+        metadata: serde_json::json!({}),
+    };
+    storage.insert_event(&event).expect("insert event");
+    drop(storage);
+    let conn = rusqlite::Connection::open(&db).expect("raw db");
+    conn.execute("UPDATE security_events SET id = 'not-a-uuid'", [])
+        .expect("corrupt id");
+    drop(conn);
+    let storage = Storage::open(&db).expect("reopen");
+    let err = storage
+        .list_events(10)
+        .expect_err("corrupt uuid must error");
+    assert!(
+        err.to_string().contains("Corrupt"),
+        "unexpected error: {err}"
+    );
+}

@@ -346,6 +346,82 @@ fn get_daemon_status(state: tauri::State<'_, DaemonState>) -> DaemonStatus {
     current
 }
 
+/// macOS system-extension embedding status.
+///
+/// Honesty contract: this only checks whether the `.systemextension`
+/// bundle is embedded at
+/// `KernLock.app/Contents/Library/SystemExtensions/` relative to the
+/// running executable. It does NOT submit an activation request and
+/// never reports the extension as active/enforcing — activation is
+/// driven by the Swift host
+/// (`crates/kernlock-platform/extension/macos/host/SystemExtensionManager.swift`,
+/// not yet linked into this Tauri binary: BLOCKED on Apple entitlement
+/// grant + signing, see ACTIVATION_RUNBOOK.md), and enforcement health
+/// comes solely from the daemon's validated ES heartbeat.
+#[derive(Debug, Clone, Serialize)]
+struct SystemExtensionStatus {
+    supported: bool,
+    bundle_id: &'static str,
+    embedded: bool,
+    embedded_path: Option<String>,
+    /// Always "unknown_not_queried" / "unsupported": no activation
+    /// state is fabricated here.
+    activation_state: &'static str,
+}
+
+#[tauri::command]
+fn get_system_extension_status() -> SystemExtensionStatus {
+    const BUNDLE_ID: &str = "com.kernlock.security.dext";
+    #[cfg(target_os = "macos")]
+    {
+        // current_exe: KernLock.app/Contents/MacOS/<binary>
+        let embedded_path = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent() // Contents/MacOS
+                .and_then(|macos_dir| macos_dir.parent()) // Contents
+                .map(|contents| {
+                    contents
+                        .join("Library")
+                        .join("SystemExtensions")
+                        .join(format!("{BUNDLE_ID}.systemextension"))
+                })
+        });
+        let embedded = embedded_path.as_ref().is_some_and(|p| p.is_dir());
+        SystemExtensionStatus {
+            supported: true,
+            bundle_id: BUNDLE_ID,
+            embedded,
+            embedded_path: embedded_path.map(|p| p.display().to_string()),
+            activation_state: "unknown_not_queried",
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SystemExtensionStatus {
+            supported: false,
+            bundle_id: BUNDLE_ID,
+            embedded: false,
+            embedded_path: None,
+            activation_state: "unsupported",
+        }
+    }
+}
+
+/// Activation/deactivation via OSSystemExtensionRequest. The Swift
+/// host (extension/macos/host/SystemExtensionManager.swift) is not yet
+/// linked into this binary (BLOCKED — Apple Endpoint Security
+/// entitlement + signed bundle required to validate), so these return
+/// an honest not-linked error rather than fabricating activation.
+/// Heartbeat remains the only Active signal.
+#[tauri::command]
+fn activate_system_extension() -> Result<String, String> {
+    Err("not_linked: Swift SystemExtension host is not linked into the desktop binary yet; activation requires the Apple Endpoint Security entitlement and a signed bundle (see extension/macos/ACTIVATION_RUNBOOK.md)".to_string())
+}
+
+#[tauri::command]
+fn deactivate_system_extension() -> Result<String, String> {
+    Err("not_linked: Swift SystemExtension host is not linked into the desktop binary yet".to_string())
+}
+
 #[tauri::command]
 fn restart_daemon(app: tauri::AppHandle, state: tauri::State<'_, DaemonState>) -> DaemonStatus {
     shutdown_daemon(&state);
@@ -365,6 +441,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_api_token,
             get_daemon_status,
+            get_system_extension_status,
+            activate_system_extension,
+            deactivate_system_extension,
             restart_daemon
         ])
         .build(tauri::generate_context!())
